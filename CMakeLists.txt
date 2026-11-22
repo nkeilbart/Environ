@@ -30,20 +30,14 @@ if(NOT COMMAND qe_add_library)
 endif()
 
 ###########################################################
-# env_util : utilities (MPI wrappers, clocks, error handling)
+# env_util : MPI wrappers, clocks and error handling, forwarded to the UtilXlib
+# of QE (the bundled UtilXlib copy is only for standalone builds)
 ###########################################################
-file(GLOB env_util_src CONFIGURE_DEPENDS UtilXlib/*.f90)
-qe_enable_cuda_fortran("${env_util_src}")
-qe_add_library(env_util ${env_util_src})
-
-add_library(env_util_c UtilXlib/cptimer.c)
+qe_add_library(env_util interfaces/qe_utilxlib.f90)
 
 target_link_libraries(env_util
     PUBLIC
-        env_util_c
-        qe_mpi_fortran
-    PRIVATE
-        qe_openmp_fortran)
+        qe_utilx)
 
 ###########################################################
 # env_fft : FFT modules, thin renames of the FFTXlib of QE
@@ -65,8 +59,8 @@ target_link_libraries(env_src
     PUBLIC
         env_fft
         env_util
-        qe_mpi_fortran
     PRIVATE
+        qe_mpi_fortran
         qe_openmp_fortran)
 
-qe_install_targets(env_src env_fft env_util env_util_c)
+qe_install_targets(env_src env_fft env_util)

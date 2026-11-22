@@ -1709,7 +1709,7 @@ CONTAINS
         !--------------------------------------------------------------------------------
         ! FFTs on the Environ grids
         !
-        CALL env_print_clock('fft')
+        CALL env_print_clock('env_fft')
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE print_environ_clocks
