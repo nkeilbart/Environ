@@ -214,55 +214,53 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (clean => this%clean)
+        !
+        IF (PRESENT(level)) THEN
             !
-            IF (PRESENT(level)) THEN
+            SELECT CASE (level)
                 !
-                SELECT CASE (level)
-                    !
-                CASE (1)
-                    !
-                    CALL this%destroy(2)
-                    !
-                    CALL clean%input()
-                    !
-                    CALL clean%debug()
-                    !
-                CASE (2)
-                    !
-                    IF (.NOT. this%main%initialized) RETURN
-                    !
-                    CALL clean%first()
-                    !
-                    CALL clean%second()
-                    !
-                    CALL clean%numerical()
-                    !
-                    RETURN
-                    !
-                CASE (3)
-                    CALL clean%first()
-                    !
-                    RETURN
-                    !
-                CASE (4)
-                    !
-                    CALL clean%second()
-                    !
-                    CALL clean%numerical()
-                    !
-                    CALL this%destroy(1)
-                    !
-                CASE DEFAULT
-                    CALL io%error(routine, "Unexpected clean level", 1)
-                    !
-                END SELECT
+            CASE (1)
                 !
-            ELSE
-                CALL clean%everything()
-            END IF
+                CALL this%destroy(2)
+                !
+                CALL this%clean%input()
+                !
+                CALL this%clean%debug()
+                !
+            CASE (2)
+                !
+                IF (.NOT. this%main%initialized) RETURN
+                !
+                CALL this%clean%first()
+                !
+                CALL this%clean%second()
+                !
+                CALL this%clean%numerical()
+                !
+                RETURN
+                !
+            CASE (3)
+                CALL this%clean%first()
+                !
+                RETURN
+                !
+            CASE (4)
+                !
+                CALL this%clean%second()
+                !
+                CALL this%clean%numerical()
+                !
+                CALL this%destroy(1)
+                !
+            CASE DEFAULT
+                CALL io%error(routine, "Unexpected clean level", 1)
+                !
+            END SELECT
             !
-        END ASSOCIATE
+        ELSE
+            CALL this%clean%everything()
+        END IF
+        !
         !
         !--------------------------------------------------------------------------------
         !
