@@ -101,6 +101,12 @@
 
 3. compile desired QE package as described above
 
+Alternatively, Environ can be compiled as part of the QE cmake build (no Environ
+configure step), provided the QE version supports `QE_ENABLE_ENVIRON=INTERNAL`:
+
+   - `cmake -DQE_ENABLE_ENVIRON=INTERNAL -DENVIRON_ROOT=<absolute_path_to_Environ> -DQE_FFTW_VENDOR=<FFTW3|Intel_DFTI|...> ..`
+   - an external FFT library must be selected explicitly with `QE_FFTW_VENDOR`
+
 If using cmake, modify the ESPRESSO_ROOT variable in the following files to reflect the build dir:
 
 - Environ/tests/environment
