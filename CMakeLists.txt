@@ -29,22 +29,6 @@ if(NOT COMMAND qe_add_library)
         "For a standalone build use ./configure and make.")
 endif()
 
-# Backend of the bundled FFT drivers. Only the selected wrapper is compiled: the
-# others are empty after preprocessing, which CMake Fortran scanning cannot see.
-# This file is processed before QE resolves QE_FFTW_VENDOR=AUTO, and the bundled
-# drivers have no backend for the FFTW copy that ships with QE.
-if(QE_FFTW_VENDOR MATCHES "^(FFTW3|Intel_FFTW3|ArmPL)$")
-    set(env_fft_backend FFTW3)
-elseif(QE_FFTW_VENDOR STREQUAL "Intel_DFTI")
-    set(env_fft_backend DFTI)
-elseif(QE_FFTW_VENDOR STREQUAL "IBMESSL")
-    set(env_fft_backend ESSL)
-else()
-    message(FATAL_ERROR
-        "Environ needs an explicit external FFT library: set QE_FFTW_VENDOR to "
-        "FFTW3, Intel_DFTI, Intel_FFTW3, ArmPL or IBMESSL (now: ${QE_FFTW_VENDOR}).")
-endif()
-
 ###########################################################
 # env_util : utilities (MPI wrappers, clocks, error handling)
 ###########################################################
@@ -62,25 +46,14 @@ target_link_libraries(env_util
         qe_openmp_fortran)
 
 ###########################################################
-# env_fft : FFT drivers
+# env_fft : FFT modules, thin renames of the FFTXlib of QE
+# (the bundled FFTXlib copy is only for standalone builds)
 ###########################################################
-file(GLOB env_fft_src CONFIGURE_DEPENDS FFTXlib/*.f90)
-list(FILTER env_fft_src EXCLUDE REGEX "fft_scalar\.(FFTW3|DFTI|ESSL|SX6)\.f90$")
-list(APPEND env_fft_src ${CMAKE_CURRENT_SOURCE_DIR}/FFTXlib/fft_scalar.${env_fft_backend}.f90)
-if(NOT QE_ENABLE_CUDA)
-    # modules in these files exist only with __CUDA
-    list(FILTER env_fft_src EXCLUDE REGEX "fft_scatter(_2d)?_gpu\.f90$")
-endif()
-qe_enable_cuda_fortran("${env_fft_src}")
-qe_add_library(env_fft ${env_fft_src})
+qe_add_library(env_fft interfaces/qe_fftxlib.f90)
 
 target_link_libraries(env_fft
     PUBLIC
-        env_util
-        qe_mpi_fortran
-    PRIVATE
-        qe_ext_fft
-        qe_openmp_fortran)
+        qe_fftx)
 
 ###########################################################
 # env_src : Environ
