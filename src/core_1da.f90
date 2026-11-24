@@ -914,7 +914,8 @@ CONTAINS
         INTEGER :: i
         !
         REAL(DP) :: zion, kbt, invkbt
-        REAL(DP) :: ez, fact, vstern, const, constl, constr
+        REAL(DP) :: ez, fact, vstern, constl, constr
+        REAL(DP) :: dv
         REAL(DP) :: arg, asinh, coth, acoth
         REAL(DP) :: lin_k, lin_e, lin_c
         REAL(DP) :: f1, f2
@@ -995,9 +996,17 @@ CONTAINS
             arg = ez / fact
             asinh = LOG(arg + SQRT(arg**2 + 1))
             vstern = 2.D0 * kbt / zion * asinh
-            arg = vstern * 0.25D0 * invkbt * zion
+            dv = 2.D0 * fpi * dipole(slab_axis) / area
+            !
+            !----------------------------------------------------------------------------
+            ! Compute left/right conditions for GCS potential (same as in calc_1da_vgcs)
+            !
+            arg = (vstern - dv * 0.5D0) * 0.25D0 * invkbt * zion
             coth = (EXP(2.D0 * arg) + 1.D0) / (EXP(2.D0 * arg) - 1.D0)
-            const = coth * EXP(zion * fact * invkbt * 0.5D0 * xstern)
+            constl = coth * EXP(zion * fact * invkbt * 0.5D0 * xstern)
+            arg = (vstern + dv * 0.5D0) * 0.25D0 * invkbt * zion
+            coth = (EXP(2.D0 * arg) + 1.D0) / (EXP(2.D0 * arg) - 1.D0)
+            constr = coth * EXP(zion * fact * invkbt * 0.5D0 * xstern)
             !
             !----------------------------------------------------------------------------
             ! Compute linearized quantities
