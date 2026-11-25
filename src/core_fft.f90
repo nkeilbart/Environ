@@ -882,7 +882,7 @@ CONTAINS
                     auxr(nl(j)) = &
                         this%cell%g(i, j) * &
                         (1.D0 / this%cell%gg(j) + this%correction(j) * pi) * &
-                        CMPLX(-AIMAG(auxg(j)), REAL(auxg(j), kind=DP))
+                        CMPLX(-AIMAG(auxg(j)), REAL(auxg(j)), kind=DP)
                     !
                 END DO
 !$omp end parallel do
