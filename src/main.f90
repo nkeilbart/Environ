@@ -412,6 +412,8 @@ CONTAINS
         !
         setup => this%setup
         !
+        CALL env_start_clock('env_upd_ions')
+        !
         this%system_ions%lupdate = .TRUE.
         this%environment_ions%lupdate = .TRUE.
         !
@@ -522,6 +524,8 @@ CONTAINS
         this%environment_system%lupdate = .FALSE.
         this%environment_ions%lupdate = .FALSE.
         !
+        CALL env_stop_clock('env_upd_ions')
+        !
         !--------------------------------------------------------------------------------
     END SUBROUTINE environ_update_ions
     !------------------------------------------------------------------------------------
@@ -553,6 +557,8 @@ CONTAINS
         environment_cell => setup%environment_cell
         !
         !--------------------------------------------------------------------------------
+        !
+        CALL env_start_clock('env_upd_elec')
         !
         this%system_electrons%lupdate = .TRUE.
         this%environment_electrons%lupdate = .TRUE.
@@ -615,6 +621,8 @@ CONTAINS
         !
         this%system_electrons%lupdate = .FALSE.
         this%environment_electrons%lupdate = .FALSE.
+        !
+        CALL env_stop_clock('env_upd_elec')
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE environ_update_electrons

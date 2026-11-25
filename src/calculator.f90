@@ -109,6 +109,8 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        CALL env_start_clock('env_calc_v')
+        !
         main => this%main
         setup => main%setup
         !
@@ -138,6 +140,8 @@ CONTAINS
                     CALL write_cube(main%vsoftcavity, main%system_ions, local_verbose)
                 !
             END IF
+            !
+            CALL env_stop_clock('env_calc_v')
             !
             RETURN
             !
@@ -275,6 +279,8 @@ CONTAINS
         !
         CALL write_cube(main%dvtot, main%system_ions, local_verbose)
         !
+        CALL env_stop_clock('env_calc_v')
+        !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_venviron
     !------------------------------------------------------------------------------------
@@ -307,6 +313,8 @@ CONTAINS
         setup => main%setup
         !
         !--------------------------------------------------------------------------------
+        !
+        CALL env_start_clock('env_calc_e')
         !
         main%eelectrostatic = 0.D0
         main%esurface = 0.D0
@@ -348,6 +356,8 @@ CONTAINS
         total_energy = total_energy + main%eelectrostatic + main%esurface + &
                        main%evolume + main%econfine + main%eelectrolyte
         !
+        CALL env_stop_clock('env_calc_e')
+        !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_eenviron
     !------------------------------------------------------------------------------------
@@ -380,6 +390,8 @@ CONTAINS
         CHARACTER(LEN=80) :: routine = 'calc_fenviron'
         !
         !--------------------------------------------------------------------------------
+        !
+        CALL env_start_clock('env_calc_f')
         !
         main => this%main
         setup => main%setup
@@ -499,6 +511,8 @@ CONTAINS
             CALL de_dboundary%destroy()
             !
         END IF
+        !
+        CALL env_stop_clock('env_calc_f')
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_fenviron
