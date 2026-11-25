@@ -48,6 +48,8 @@ MODULE class_density
     !
     PRIVATE
     !
+    PUBLIC :: device_enter_array, device_delete_array, device_copyout_array
+    !
     !------------------------------------------------------------------------------------
     !>
     !!

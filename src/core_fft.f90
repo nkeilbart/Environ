@@ -83,6 +83,7 @@ MODULE class_core_fft
         PROCEDURE :: divergence => divergence_fft
         PROCEDURE :: laplacian => laplacian_fft
         PROCEDURE :: hessian => hessian_fft
+        PROCEDURE :: dsurface => dsurface_fft
         !
         PROCEDURE :: calc_convolution_density
         PROCEDURE :: calc_convolution_gradient
@@ -321,6 +322,45 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE hessian_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates grad = \grad a, the surface derivative dsurf of a (without
+    !! prefactor) and, if requested, lapla = laplacian(a), without returning the
+    !! hessian of a
+    !! input : f(:)      a real function on the real-space FFT grid
+    !! output: grad(3,:) \grad a, real, on the real-space FFT grid
+    !!         dsurf(:)  \sum_{j/=k} (g_j g_k h_jk - g_j g_j h_kk) / |g|^3
+    !!         lapl(:)   \nabla^2 a
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dsurface_fft(this, f, grad, dsurf, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_fft), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: f
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: grad
+        TYPE(environ_density), INTENT(INOUT) :: dsurf
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: lapl
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (PRESENT(lapl)) THEN
+            !
+            CALL calc_dsurface_fft(this%cell%dfft, this%cell%g, this%cell%ir_end, &
+                                   f%of_r, grad%of_r, dsurf%of_r, lapl%of_r)
+            !
+        ELSE
+            !
+            CALL calc_dsurface_fft(this%cell%dfft, this%cell%g, this%cell%ir_end, &
+                                   f%of_r, grad%of_r, dsurf%of_r)
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dsurface_fft
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
@@ -775,6 +815,157 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_hessian_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates ga = \grad a, the surface derivative of a (without prefactor) on
+    !! the first ir_end points and, if present, lapla = laplacian(a).
+    !!
+    !! The six independent components of the hessian are kept in a work array (on
+    !! the device with OpenACC) instead of being returned, so that the caller does
+    !! not need a hessian on the host.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_dsurface_fft(dfft, g, ir_end, a, ga, dsurf, lapla)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        INTEGER, INTENT(IN) :: ir_end
+        REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
+        REAL(DP), INTENT(INOUT) :: dsurf(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(OUT) :: lapla(dfft%nnr)
+        !
+        REAL(DP), PARAMETER :: toldsurface = 1.D-50
+        !
+        INTEGER :: i, j, k, n, nnr, ngm
+        REAL(DP) :: g1, g2, g3, gmod, d
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:), haux(:)
+        REAL(DP), ALLOCATABLE :: hess(:, :)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (aux(nnr), gaux(nnr), haux(nnr))
+        ALLOCATE (hess(6, nnr)) ! (1,1), (2,1), (2,2), (3,1), (3,2), (3,3)
+        !
+        !$acc data copyin(a, g) copyout(ga) copy(dsurf) create(aux, gaux, haux, hess)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            aux(n) = CMPLX(a(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(aux)
+        CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
+        !$acc end host_data
+        !
+        !--------------------------------------------------------------------------------
+        ! Gradient and second derivatives, as in calc_hessian_fft
+        !
+        k = 0
+        !
+        DO i = 1, 3
+            !
+            CALL calc_ig_times(dfft, g, i, aux, gaux)
+            !
+            !$acc host_data use_device(gaux)
+            CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                ga(i, n) = tpi * REAL(gaux(n), kind=DP)
+                ! add the factor 2\pi/a missing in the definition of G
+            END DO
+            !
+            DO j = 1, i
+                k = k + 1
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    haux(n) = (0.0_DP, 0.0_DP)
+                END DO
+                !
+                IF (dfft%lgamma) THEN
+                    !
+                    !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+                    DO n = 1, ngm
+                        haux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        haux(dfft%nlm(n)) = CONJG(haux(dfft%nl(n)))
+                    END DO
+                    !
+                ELSE
+                    !
+                    !$acc parallel loop present(dfft, dfft%nl)
+                    DO n = 1, ngm
+                        haux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                    END DO
+                    !
+                END IF
+                !
+                !$acc host_data use_device(haux)
+                CALL env_invfft('Rho', haux, dfft) ! bring back to R-space
+                !$acc end host_data
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    hess(k, n) = tpi2 * REAL(haux(n), kind=DP)
+                    ! add the factor (2\pi)**2 missing in the definition of G
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Laplacian as the trace of the hessian
+        !
+        IF (PRESENT(lapla)) THEN
+            !
+            !$acc parallel loop copyout(lapla)
+            DO n = 1, nnr
+                lapla(n) = hess(1, n) + hess(3, n) + hess(6, n)
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Surface derivative, summed in the order of calc_dsurface_no_pre
+        !
+        !$acc parallel loop private(g1, g2, g3, gmod, d)
+        DO n = 1, ir_end
+            g1 = ga(1, n)
+            g2 = ga(2, n)
+            g3 = ga(3, n)
+            gmod = g1**2 + g2**2 + g3**2
+            !
+            IF (gmod < toldsurface) THEN
+                dsurf(n) = 0.D0
+            ELSE
+                d = 0.D0
+                d = d + g1 * g2 * hess(2, n) - g1 * g1 * hess(3, n)
+                d = d + g1 * g3 * hess(4, n) - g1 * g1 * hess(6, n)
+                d = d + g2 * g1 * hess(2, n) - g2 * g2 * hess(1, n)
+                d = d + g2 * g3 * hess(5, n) - g2 * g2 * hess(6, n)
+                d = d + g3 * g1 * hess(4, n) - g3 * g3 * hess(1, n)
+                d = d + g3 * g2 * hess(5, n) - g3 * g3 * hess(3, n)
+                dsurf(n) = d / gmod / SQRT(gmod)
+            END IF
+            !
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (aux, gaux, haux, hess)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_dsurface_fft
     !------------------------------------------------------------------------------------
     !>
     !!

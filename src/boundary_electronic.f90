@@ -39,6 +39,7 @@ MODULE class_boundary_electronic
     !------------------------------------------------------------------------------------
     !
     USE class_io, ONLY: io
+    USE env_mp, ONLY: env_mp_sum
     !
     USE environ_param, ONLY: DP
     !
@@ -327,6 +328,7 @@ CONTAINS
         TYPE(environ_hessian), POINTER :: hessloc
         !
         INTEGER :: i, j
+        LOGICAL :: ldevice, lcopy, lsurface
         !
         CHARACTER(LEN=80) :: routine = 'boundary_of_density'
         !
@@ -359,35 +361,82 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            DO i = 1, cell%ir_end
-                scal%of_r(i) = 1.D0 - sfunct1(rho(i), rhomax, rhomin, fact)
-                dscal%of_r(i) = -dsfunct1(rho(i), rhomax, rhomin, fact)
-                d2scal%of_r(i) = -d2sfunct1(rho(i), rhomax, rhomin, fact)
-            END DO
+            ! With OpenACC the boundary is built on the device, unless it is solvent
+            ! aware (that path needs the hessian and still works on the host): the
+            ! density and the fields of the boundary are placed there for the
+            ! duration of this routine, so that the kernels below and the FFT
+            ! derivatives do not copy them at every step. Fields that are only
+            ! written up to ir_end keep their values beyond it.
+            !
+            ! When the hessian is only needed for the surface derivative, the latter
+            ! is computed by the core without building the hessian on the host.
+            !
+            ldevice = .NOT. this%solvent_aware
+            lsurface = this%need_hessian .AND. .NOT. this%solvent_aware
+            lcopy = cell%ir_end < cell%nnr
+            !
+            IF (ldevice) THEN
+                !
+                CALL device_enter_array(cell%nnr, denloc%of_r, .TRUE.)
+                !
+                CALL device_enter_array(cell%nnr, scal%of_r, lcopy)
+                !
+                CALL device_enter_array(cell%nnr, dscal%of_r, lcopy)
+                !
+                CALL device_enter_array(cell%nnr, d2scal%of_r, lcopy)
+                !
+                IF (this%need_gradient) THEN
+                    !
+                    CALL device_enter_array(3 * cell%nnr, grad%of_r, .FALSE.)
+                    !
+                    CALL device_enter_array(cell%nnr, grad%modulus%of_r, lcopy)
+                    !
+                END IF
+                !
+                IF (this%need_laplacian) &
+                    CALL device_enter_array(cell%nnr, lapl%of_r, .FALSE.)
+                !
+                IF (lsurface) CALL device_enter_array(cell%nnr, dsurf%of_r, lcopy)
+                !
+            END IF
+            !
+            CALL sccs_switching(ldevice, cell%ir_end, rhomax, rhomin, fact, denloc%of_r, &
+                                scal%of_r, dscal%of_r, d2scal%of_r)
             !
             !----------------------------------------------------------------------------
             ! Compute boundary derivatives, if needed
             !
-            IF (this%need_hessian) THEN
-                !
-                IF (this%solvent_aware) THEN
-                    hessloc => this%hessian
-                ELSE
-                    ALLOCATE (hessloc)
-                    !
-                    CALL hessloc%init(cell)
-                    !
-                END IF
-                !
-            END IF
+            IF (this%need_hessian .AND. this%solvent_aware) hessloc => this%hessian
             !
             SELECT CASE (this%derivatives_method)
                 !
             CASE ('fft')
-                CALL this%compute_boundary_derivatives_fft(scal, hessloc)
+                !
+                IF (lsurface) THEN
+                    !
+                    IF (this%need_laplacian) THEN
+                        CALL derivatives%dsurface(scal, grad, dsurf, lapl)
+                    ELSE
+                        CALL derivatives%dsurface(scal, grad, dsurf)
+                    END IF
+                    !
+                ELSE
+                    CALL this%compute_boundary_derivatives_fft(scal, hessloc)
+                END IF
                 !
             CASE ('chain')
-                CALL this%compute_boundary_derivatives_fft(denloc, hessloc)
+                !
+                IF (lsurface) THEN
+                    !
+                    IF (this%need_laplacian) THEN
+                        CALL derivatives%dsurface(denloc, grad, dsurf, lapl)
+                    ELSE
+                        CALL derivatives%dsurface(denloc, grad, dsurf)
+                    END IF
+                    !
+                ELSE
+                    CALL this%compute_boundary_derivatives_fft(denloc, hessloc)
+                END IF
                 !
                 !------------------------------------------------------------------------
                 ! Apply chain rule
@@ -413,18 +462,11 @@ CONTAINS
                 END IF
                 !
                 IF (this%need_laplacian) &
-                    lapl%of_r = lapl%of_r * dscal%of_r + &
-                                (grad%of_r(1, :)**2 + &
-                                 grad%of_r(2, :)**2 + &
-                                 grad%of_r(3, :)**2) * d2scal%of_r
+                    CALL sccs_chain_laplacian(ldevice, cell%nnr, dscal%of_r, &
+                                              d2scal%of_r, grad%of_r, lapl%of_r)
                 !
-                IF (this%need_gradient) THEN
-                    !
-                    DO i = 1, 3
-                        grad%of_r(i, :) = grad%of_r(i, :) * dscal%of_r
-                    END DO
-                    !
-                END IF
+                IF (this%need_gradient) &
+                    CALL sccs_chain_gradient(ldevice, cell%nnr, dscal%of_r, grad%of_r)
                 !
             CASE DEFAULT
                 CALL io%error(routine, "Unexpected derivatives method", 1)
@@ -434,21 +476,217 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Final updates
             !
-            this%volume = scal%integrate()
+            this%volume = sccs_sum(ldevice, cell%ir_end, scal%of_r)
+            !
+            CALL env_mp_sum(this%volume, cell%dfft%comm)
+            !
+            this%volume = this%volume * cell%domega
             !
             IF (this%need_gradient) THEN
                 !
-                CALL grad%update_modulus()
+                CALL sccs_modulus(ldevice, cell%ir_end, grad%of_r, grad%modulus%of_r)
                 !
-                this%surface = grad%modulus%integrate()
+                this%surface = sccs_sum(ldevice, cell%ir_end, grad%modulus%of_r)
+                !
+                CALL env_mp_sum(this%surface, cell%dfft%comm)
+                !
+                this%surface = this%surface * cell%domega
             END IF
             !
-            IF (this%need_hessian .AND. .NOT. this%solvent_aware) CALL hessloc%destroy()
+            !----------------------------------------------------------------------------
+            ! Bring the boundary back to the host and release the device copies
+            !
+            IF (ldevice) THEN
+                !
+                CALL device_delete_array(cell%nnr, denloc%of_r)
+                !
+                CALL device_copyout_array(cell%nnr, scal%of_r)
+                !
+                CALL device_copyout_array(cell%nnr, dscal%of_r)
+                !
+                CALL device_copyout_array(cell%nnr, d2scal%of_r)
+                !
+                IF (this%need_gradient) THEN
+                    !
+                    CALL device_copyout_array(3 * cell%nnr, grad%of_r)
+                    !
+                    CALL device_copyout_array(cell%nnr, grad%modulus%of_r)
+                    !
+                END IF
+                !
+                IF (this%need_laplacian) CALL device_copyout_array(cell%nnr, lapl%of_r)
+                !
+                IF (lsurface) CALL device_copyout_array(cell%nnr, dsurf%of_r)
+                !
+            END IF
             !
         END ASSOCIATE
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE boundary_of_density
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                          KERNELS OF THE ELECTRONIC BOUNDARY
+    !
+    ! Plain-array kernels, offloaded with OpenACC when on_device is true (the arrays
+    ! are then expected to be on the device already) and run on the host otherwise.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Switching function of the density and its first and second derivatives
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sccs_switching(on_device, n, rhomax, rhomin, fact, rho, scal, dscal, &
+                              d2scal)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: on_device
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: rhomax, rhomin, fact
+        REAL(DP), INTENT(IN) :: rho(n)
+        !
+        REAL(DP), INTENT(INOUT) :: scal(n), dscal(n), d2scal(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: x, xmax, xmin, f
+        !
+        !--------------------------------------------------------------------------------
+        !
+        xmax = rhomax
+        xmin = rhomin
+        f = fact
+        !
+        !$acc parallel loop if(on_device) copyin(rho) copy(scal, dscal, d2scal) &
+        !$acc & private(x)
+        DO i = 1, n
+            x = rho(i)
+            scal(i) = 1.D0 - sfunct1(x, xmax, xmin, f)
+            dscal(i) = -dsfunct1(x, xmax, xmin, f)
+            d2scal(i) = -d2sfunct1(x, xmax, xmin, f)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sccs_switching
+    !------------------------------------------------------------------------------------
+    !>
+    !! Chain rule for the laplacian: on entry grad and lapl are the derivatives of
+    !! the density, on exit lapl is the laplacian of the switching function
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sccs_chain_laplacian(on_device, n, dscal, d2scal, grad, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: on_device
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: dscal(n), d2scal(n), grad(3, n)
+        !
+        REAL(DP), INTENT(INOUT) :: lapl(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop if(on_device) copyin(dscal, d2scal, grad) copy(lapl)
+        DO i = 1, n
+            !
+            lapl(i) = lapl(i) * dscal(i) + &
+                      (grad(1, i)**2 + grad(2, i)**2 + grad(3, i)**2) * d2scal(i)
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sccs_chain_laplacian
+    !------------------------------------------------------------------------------------
+    !>
+    !! Chain rule for the gradient: grad = grad * dscal
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sccs_chain_gradient(on_device, n, dscal, grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: on_device
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: dscal(n)
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop if(on_device) copyin(dscal) copy(grad)
+        DO i = 1, n
+            grad(1, i) = grad(1, i) * dscal(i)
+            grad(2, i) = grad(2, i) * dscal(i)
+            grad(3, i) = grad(3, i) * dscal(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sccs_chain_gradient
+    !------------------------------------------------------------------------------------
+    !>
+    !! Modulus of the gradient on the first n points
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sccs_modulus(on_device, n, grad, modulus)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: on_device
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: grad(3, n)
+        !
+        REAL(DP), INTENT(INOUT) :: modulus(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop if(on_device) copyin(grad) copy(modulus)
+        DO i = 1, n
+            modulus(i) = SQRT(grad(1, i)**2 + grad(2, i)**2 + grad(3, i)**2)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sccs_modulus
+    !------------------------------------------------------------------------------------
+    !>
+    !! Sum of the first n points of a field (the points owned by this process)
+    !!
+    !------------------------------------------------------------------------------------
+    FUNCTION sccs_sum(on_device, n, a) RESULT(total)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: on_device
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        REAL(DP) :: total
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        total = 0.D0
+        !
+        !$acc parallel loop if(on_device) copyin(a) reduction(+:total)
+        DO i = 1, n
+            total = total + a(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION sccs_sum
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
