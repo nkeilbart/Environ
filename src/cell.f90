@@ -49,6 +49,8 @@ MODULE class_cell
     !
     PRIVATE
     !
+    PUBLIC :: cell_grid_distance
+    !
     !------------------------------------------------------------------------------------
     !>
     !! A simulation cell
@@ -127,6 +129,7 @@ MODULE class_cell
         PROCEDURE :: get_min_distance
         PROCEDURE :: ir2ijk
         PROCEDURE :: ir2coords
+        PROCEDURE :: grid_parameters
         PROCEDURE :: map_to_gridx
         PROCEDURE :: planar_average
         PROCEDURE :: running_average
@@ -686,6 +689,140 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE ir2coords
+    !------------------------------------------------------------------------------------
+    !>
+    !! Returns the parameters that cell_grid_distance needs to locate the points of
+    !! the real-space grid of this process
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE grid_parameters(this, ngrid, step)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_cell), INTENT(IN) :: this
+        !
+        INTEGER, INTENT(OUT) :: ngrid(7)
+        REAL(DP), INTENT(OUT) :: step(3)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        ngrid(1) = this%nrx(1)
+        ngrid(2) = this%dfft%my_nr2p
+        ngrid(3) = this%j0
+        ngrid(4) = this%k0
+        ngrid(5:7) = this%nr
+        !
+        step(1) = this%in1
+        step(2) = this%in2
+        step(3) = this%in3
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE grid_parameters
+    !------------------------------------------------------------------------------------
+    !>
+    !! Minimum-image displacement r, and its square modulus r2, of grid point ir from
+    !! pos, for a function of dimensionality dim along axis.
+    !!
+    !! Same result as get_min_distance, but it only takes plain arguments (see
+    !! grid_parameters), so that it can be called for every grid point inside an
+    !! OpenACC region: the position of the point is computed from its index as in
+    !! ir2coords instead of being read from the stored coordinates.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_grid_distance(ir, ngrid, step, at, bg, origin, corners, dim, axis, &
+                                  pos, r, r2, physical)
+        !--------------------------------------------------------------------------------
+        !$acc routine seq
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: ir, ngrid(7), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3)
+        !
+        REAL(DP), INTENT(OUT) :: r(3), r2
+        LOGICAL, INTENT(OUT) :: physical
+        !
+        INTEGER :: i, j, k, l, idx
+        REAL(DP) :: s(3), t(3), rmin(3), r2min
+        !
+        !--------------------------------------------------------------------------------
+        ! Convert single ir index to i, j, k
+        !
+        idx = ir - 1
+        k = idx / (ngrid(1) * ngrid(2))
+        idx = idx - (ngrid(1) * ngrid(2)) * k
+        k = k + ngrid(4)
+        j = idx / ngrid(1)
+        idx = idx - ngrid(1) * j
+        j = j + ngrid(3)
+        i = idx
+        !
+        physical = i < ngrid(5) .AND. j < ngrid(6) .AND. k < ngrid(7)
+        ! check if current point was generated for optimization of fft grids
+        !
+        r = 0.D0
+        r2 = 0.D0
+        !
+        IF (.NOT. physical) RETURN
+        !
+        !--------------------------------------------------------------------------------
+        ! Displacement from pos
+        !
+        DO l = 1, 3
+            !
+            r(l) = DBLE(i) * step(1) * at(l, 1) + &
+                   DBLE(j) * step(2) * at(l, 2) + &
+                   DBLE(k) * step(3) * at(l, 3)
+            !
+            r(l) = r(l) + origin(l)
+            r(l) = r(l) - pos(l)
+        END DO
+        !
+        IF (dim == 1) THEN
+            r(axis) = 0.D0
+        ELSE IF (dim == 2) THEN
+            !
+            DO l = 1, 3
+                IF (l /= axis) r(l) = 0.D0
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Minimum image convention
+        !
+        DO l = 1, 3
+            s(l) = r(1) * bg(1, l) + r(2) * bg(2, l) + r(3) * bg(3, l)
+            s(l) = s(l) - FLOOR(s(l))
+        END DO
+        !
+        DO l = 1, 3
+            r(l) = at(l, 1) * s(1) + at(l, 2) * s(2) + at(l, 3) * s(3)
+        END DO
+        !
+        rmin = r
+        r2min = r(1) * r(1) + r(2) * r(2) + r(3) * r(3)
+        !
+        DO l = 2, 8
+            t(1) = r(1) + corners(1, l)
+            t(2) = r(2) + corners(2, l)
+            t(3) = r(3) + corners(3, l)
+            r2 = t(1) * t(1) + t(2) * t(2) + t(3) * t(3)
+            !
+            IF (r2 < r2min) THEN
+                rmin = t
+                r2min = r2
+            END IF
+            !
+        END DO
+        !
+        r = rmin
+        r2 = r2min
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_grid_distance
     !------------------------------------------------------------------------------------
     !>
     !! Map array onto parallelization-optimized grid

@@ -103,12 +103,34 @@ CONTAINS
         REAL(DP) :: r(3), r2, scale, dist, arg, chargeanalytic, integral, local_charge
         REAL(DP), ALLOCATABLE :: local(:)
         !
+        LOGICAL :: lzero
+        REAL(DP) :: vzero
+        !
         CHARACTER(LEN=80) :: routine = 'density_of_function'
         !
         !--------------------------------------------------------------------------------
         !
         IF (this%axis < 1 .OR. this%axis > 3) &
             CALL io%error(routine, "Wrong value of axis", 1)
+        !
+        !--------------------------------------------------------------------------------
+        ! Without stored distances the function is generated on the grid by a kernel,
+        ! offloaded with OpenACC
+        !
+        IF (.NOT. PRESENT(ir)) THEN
+            !
+            lzero = this%f_type == 4
+            vzero = 0.D0
+            !
+            IF (lzero) vzero = this%volume
+            !
+            IF (PRESENT(zero)) lzero = lzero .OR. zero
+            !
+            CALL erfc_density_on_grid(this, density%cell, lzero, vzero, density%of_r)
+            !
+            RETURN
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
         ! If called directly and not through a functions object, initialize the register
@@ -225,12 +247,30 @@ CONTAINS
         REAL(DP) :: r(3), r2, scale, dist, arg, chargeanalytic, local_charge
         REAL(DP), ALLOCATABLE :: gradlocal(:, :)
         !
+        LOGICAL :: lzero
+        !
         CHARACTER(LEN=80) :: routine = 'gradient_of_function'
         !
         !--------------------------------------------------------------------------------
         !
         IF (this%axis < 1 .OR. this%axis > 3) &
             CALL io%error(routine, "Wrong value of axis", 1)
+        !
+        !--------------------------------------------------------------------------------
+        ! Without stored distances the function is generated on the grid by a kernel,
+        ! offloaded with OpenACC
+        !
+        IF (.NOT. PRESENT(ir)) THEN
+            !
+            lzero = .FALSE.
+            !
+            IF (PRESENT(zero)) lzero = zero
+            !
+            CALL erfc_gradient_on_grid(this, gradient%cell, lzero, gradient%of_r)
+            !
+            RETURN
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
         ! If called directly and not through a functions object, initialize the register
@@ -342,12 +382,30 @@ CONTAINS
         REAL(DP) :: r(3), r2, scale, dist, arg, chargeanalytic, local_charge
         REAL(DP), ALLOCATABLE :: lapllocal(:)
         !
+        LOGICAL :: lzero
+        !
         CHARACTER(LEN=80) :: routine = 'laplacian_of_function'
         !
         !--------------------------------------------------------------------------------
         !
         IF (this%axis < 1 .OR. this%axis > 3) &
             CALL io%error(routine, "Wrong value of axis", 1)
+        !
+        !--------------------------------------------------------------------------------
+        ! Without stored distances the function is generated on the grid by a kernel,
+        ! offloaded with OpenACC
+        !
+        IF (.NOT. PRESENT(ir)) THEN
+            !
+            lzero = .FALSE.
+            !
+            IF (PRESENT(zero)) lzero = zero
+            !
+            CALL erfc_laplacian_on_grid(this, laplacian%cell, lzero, laplacian%of_r)
+            !
+            RETURN
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
         ! If called directly and not through a functions object, initialize the register
@@ -478,12 +536,30 @@ CONTAINS
         REAL(DP) :: r(3), r2, scale, dist, arg, tmp, chargeanalytic, local_charge
         REAL(DP), ALLOCATABLE :: hesslocal(:, :, :)
         !
+        LOGICAL :: lzero
+        !
         CHARACTER(LEN=80) :: routine = 'hessian_of_function'
         !
         !--------------------------------------------------------------------------------
         !
         IF (this%axis < 1 .OR. this%axis > 3) &
             CALL io%error(routine, "Wrong value of axis", 1)
+        !
+        !--------------------------------------------------------------------------------
+        ! Without stored distances the function is generated on the grid by a kernel,
+        ! offloaded with OpenACC
+        !
+        IF (.NOT. PRESENT(ir)) THEN
+            !
+            lzero = .FALSE.
+            !
+            IF (PRESENT(zero)) lzero = zero
+            !
+            CALL erfc_hessian_on_grid(this, hessian%cell, lzero, hessian%of_r)
+            !
+            RETURN
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
         ! If called directly and not through a functions object, initialize the register
@@ -714,6 +790,475 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE derivative_of_function
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                               GENERATION ON THE GRID
+    !
+    ! Used when the function is generated directly on the real-space grid, without
+    ! the distances stored by a previous call. Each *_on_grid routine sets the
+    ! parameters of the function and calls a plain-array kernel that loops over the
+    ! grid, offloaded with OpenACC. The position of each point is computed from its
+    ! index (cell_grid_distance), so that only the result is exchanged with the
+    ! device: it is created there when it starts from a constant, copied in when the
+    ! function is added to its current values, and copied out at the end.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_density_on_grid(this, cell, lzero, vzero, dens)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_function_erfc), INTENT(IN) :: this
+        TYPE(environ_cell), INTENT(IN) :: cell
+        LOGICAL, INTENT(IN) :: lzero ! start from vzero instead of the current values
+        REAL(DP), INTENT(IN) :: vzero
+        !
+        REAL(DP), INTENT(INOUT) :: dens(cell%nnr)
+        !
+        INTEGER :: ngrid(7)
+        REAL(DP) :: step(3), scale, chargeanalytic, local_charge, integral
+        !
+        !--------------------------------------------------------------------------------
+        !
+        local_charge = this%get_charge(cell)
+        chargeanalytic = this%erfcvolume(cell)
+        !
+        scale = local_charge / chargeanalytic * 0.5D0
+        ! scaling factor, take into account rescaling of generated density
+        ! to obtain the correct integrated total charge
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_density_kernel(lzero, vzero, cell%ir_end, cell%nnr, ngrid, step, &
+                                 cell%at, cell%bg, cell%origin, cell%corners, this%dim, &
+                                 this%axis, this%pos, this%spread, this%width, scale, &
+                                 integral, dens)
+        !
+        !--------------------------------------------------------------------------------
+        ! Check integral of function is consistent with analytic one
+        !
+        integral = integral * cell%omega / DBLE(cell%nnt) * 0.5D0
+        !
+        CALL env_mp_sum(integral, cell%dfft%comm)
+        !
+        IF (ABS(integral - chargeanalytic) / chargeanalytic > 1.D-4) &
+            CALL io%warning("wrong integral of erfc function", 1005)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_density_on_grid
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_gradient_on_grid(this, cell, lzero, grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_function_erfc), INTENT(IN) :: this
+        TYPE(environ_cell), INTENT(IN) :: cell
+        LOGICAL, INTENT(IN) :: lzero ! start from zero instead of the current values
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, cell%nnr)
+        !
+        INTEGER :: ngrid(7)
+        REAL(DP) :: step(3), scale
+        !
+        !--------------------------------------------------------------------------------
+        !
+        scale = this%get_charge(cell) / this%erfcvolume(cell) / sqrtpi / this%spread
+        ! scaling factor, take into account rescaling of generated density
+        ! to obtain the correct integrated total charge
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_gradient_kernel(lzero, cell%nnr, ngrid, step, cell%at, cell%bg, &
+                                  cell%origin, cell%corners, this%dim, this%axis, &
+                                  this%pos, this%spread, this%width, scale, grad)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_on_grid
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_laplacian_on_grid(this, cell, lzero, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_function_erfc), INTENT(IN) :: this
+        TYPE(environ_cell), INTENT(IN) :: cell
+        LOGICAL, INTENT(IN) :: lzero ! start from zero instead of the current values
+        !
+        REAL(DP), INTENT(INOUT) :: lapl(cell%nnr)
+        !
+        INTEGER :: ngrid(7)
+        REAL(DP) :: step(3), scale
+        !
+        CHARACTER(LEN=80) :: routine = 'erfc_laplacian_on_grid'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (this%dim < 0 .OR. this%dim > 2) &
+            CALL io%error(routine, "Unexpected system dimensions", 1)
+        !
+        scale = this%get_charge(cell) / this%erfcvolume(cell) / sqrtpi / this%spread
+        ! scaling factor, take into account rescaling of generated density
+        ! to obtain the correct integrated total charge
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_laplacian_kernel(lzero, cell%nnr, ngrid, step, cell%at, cell%bg, &
+                                   cell%origin, cell%corners, this%dim, this%axis, &
+                                   this%pos, this%spread, this%width, scale, lapl)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_laplacian_on_grid
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_hessian_on_grid(this, cell, lzero, hess)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_function_erfc), INTENT(IN) :: this
+        TYPE(environ_cell), INTENT(IN) :: cell
+        LOGICAL, INTENT(IN) :: lzero ! start from zero instead of the current values
+        !
+        REAL(DP), INTENT(INOUT) :: hess(3, 3, cell%nnr)
+        !
+        INTEGER :: ngrid(7)
+        REAL(DP) :: step(3), scale
+        !
+        !--------------------------------------------------------------------------------
+        !
+        scale = this%get_charge(cell) / this%erfcvolume(cell) / sqrtpi / this%spread
+        ! scaling factor, take into account rescaling of generated density
+        ! to obtain the correct integrated total charge
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_hessian_kernel(lzero, cell%nnr, ngrid, step, cell%at, cell%bg, &
+                                 cell%origin, cell%corners, this%dim, this%axis, &
+                                 this%pos, this%spread, this%width, scale, hess)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_hessian_on_grid
+    !------------------------------------------------------------------------------------
+    !>
+    !! dens = dens + scale * erfc((dist - width) / spread) on the first n points, and
+    !! total = sum of the erfc values
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_density_kernel(lzero, vzero, n, nnr, ngrid, step, at, bg, origin, &
+                                   corners, dim, axis, pos, spread, width, scale, total, &
+                                   dens)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: lzero
+        INTEGER, INTENT(IN) :: n, nnr, ngrid(7), dim, axis
+        REAL(DP), INTENT(IN) :: vzero, step(3), at(3, 3), bg(3, 3), origin(3)
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        !
+        REAL(DP), INTENT(OUT) :: total
+        REAL(DP), INTENT(INOUT) :: dens(nnr)
+        !
+        INTEGER :: i
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, val, cutoff
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lzero) THEN
+            !
+            !$acc enter data create(dens)
+            !
+            !$acc parallel loop present(dens)
+            DO i = 1, nnr
+                dens(i) = vzero
+            END DO
+            !
+        ELSE
+            !$acc enter data copyin(dens)
+        END IF
+        !
+        total = 0.D0
+        cutoff = 5.D0 * spread + width
+        !
+        !$acc parallel loop present(dens) &
+        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
+        !$acc & private(r, r2, physical, dist, arg, val) reduction(+:total)
+        DO i = 1, n
+            !
+            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
+                                    pos, r, r2, physical)
+            ! compute minimum distance using minimum image convention
+            !
+            IF (physical) THEN
+                dist = SQRT(r2)
+                !
+                IF (dist <= cutoff) THEN
+                    arg = (dist - width) / spread
+                    val = environ_erfc(arg) ! compute error function
+                    total = total + val
+                    dens(i) = dens(i) + scale * val
+                    ! rescale generated function to obtain the requested integral
+                END IF
+                !
+            END IF
+            !
+        END DO
+        !
+        !$acc exit data copyout(dens)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_density_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! grad = grad + scale * gradient of the error function
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_gradient_kernel(lzero, nnr, ngrid, step, at, bg, origin, corners, &
+                                    dim, axis, pos, spread, width, scale, grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: lzero
+        INTEGER, INTENT(IN) :: nnr, ngrid(7), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, nnr)
+        !
+        INTEGER :: i
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, fact, cutoff
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lzero) THEN
+            !
+            !$acc enter data create(grad)
+            !
+            !$acc parallel loop present(grad)
+            DO i = 1, nnr
+                grad(1, i) = 0.D0
+                grad(2, i) = 0.D0
+                grad(3, i) = 0.D0
+            END DO
+            !
+        ELSE
+            !$acc enter data copyin(grad)
+        END IF
+        !
+        cutoff = 5.D0 * spread + width
+        !
+        !$acc parallel loop present(grad) &
+        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
+        !$acc & private(r, r2, physical, dist, arg, fact)
+        DO i = 1, nnr
+            !
+            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
+                                    pos, r, r2, physical)
+            ! compute minimum distance using minimum image convention
+            !
+            IF (physical) THEN
+                dist = SQRT(r2)
+                !
+                IF (dist <= cutoff .AND. dist > func_tol) THEN
+                    arg = (dist - width) / spread
+                    fact = -EXP(-arg**2)
+                    grad(1, i) = grad(1, i) + fact * r(1) / dist * scale
+                    grad(2, i) = grad(2, i) + fact * r(2) / dist * scale
+                    grad(3, i) = grad(3, i) + fact * r(3) / dist * scale
+                END IF
+                !
+            END IF
+            !
+        END DO
+        !
+        !$acc exit data copyout(grad)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! lapl = lapl + scale * laplacian of the error function
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_laplacian_kernel(lzero, nnr, ngrid, step, at, bg, origin, corners, &
+                                     dim, axis, pos, spread, width, scale, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: lzero
+        INTEGER, INTENT(IN) :: nnr, ngrid(7), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        !
+        REAL(DP), INTENT(INOUT) :: lapl(nnr)
+        !
+        INTEGER :: i
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, val, cutoff
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lzero) THEN
+            !
+            !$acc enter data create(lapl)
+            !
+            !$acc parallel loop present(lapl)
+            DO i = 1, nnr
+                lapl(i) = 0.D0
+            END DO
+            !
+        ELSE
+            !$acc enter data copyin(lapl)
+        END IF
+        !
+        cutoff = 5.D0 * spread + width
+        !
+        !$acc parallel loop present(lapl) &
+        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
+        !$acc & private(r, r2, physical, dist, arg, val)
+        DO i = 1, nnr
+            !
+            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
+                                    pos, r, r2, physical)
+            ! compute minimum distance using minimum image convention
+            !
+            IF (physical) THEN
+                dist = SQRT(r2)
+                !
+                IF (dist <= cutoff) THEN
+                    arg = (dist - width) / spread
+                    val = 0.D0
+                    !
+                    IF (dim == 0) THEN
+                        !
+                        IF (dist > func_tol) &
+                            val = -EXP(-arg**2) * (1.D0 / dist - arg / spread) * 2.D0
+                        !
+                    ELSE IF (dim == 1) THEN
+                        !
+                        IF (dist > func_tol) &
+                            val = -EXP(-arg**2) * (1.D0 / dist - 2.D0 * arg / spread)
+                        !
+                    ELSE
+                        val = EXP(-arg**2) * arg / spread * 2.D0
+                    END IF
+                    !
+                    lapl(i) = lapl(i) + val * scale
+                END IF
+                !
+            END IF
+            !
+        END DO
+        !
+        !$acc exit data copyout(lapl)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_laplacian_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! hess = hess + scale * hessian of the error function
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_hessian_kernel(lzero, nnr, ngrid, step, at, bg, origin, corners, &
+                                   dim, axis, pos, spread, width, scale, hess)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: lzero
+        INTEGER, INTENT(IN) :: nnr, ngrid(7), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        !
+        REAL(DP), INTENT(INOUT) :: hess(3, 3, nnr)
+        !
+        INTEGER :: i, j, k
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, tmp, fact, cutoff
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lzero) THEN
+            !
+            !$acc enter data create(hess)
+            !
+            !$acc parallel loop collapse(3) present(hess)
+            DO i = 1, nnr
+                !
+                DO k = 1, 3
+                    !
+                    DO j = 1, 3
+                        hess(j, k, i) = 0.D0
+                    END DO
+                    !
+                END DO
+                !
+            END DO
+            !
+        ELSE
+            !$acc enter data copyin(hess)
+        END IF
+        !
+        cutoff = 5.D0 * spread + width
+        !
+        !$acc parallel loop present(hess) &
+        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
+        !$acc & private(r, r2, physical, dist, arg, tmp, fact, j, k)
+        DO i = 1, nnr
+            !
+            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
+                                    pos, r, r2, physical)
+            ! compute minimum distance using minimum image convention
+            !
+            IF (physical) THEN
+                dist = SQRT(r2)
+                !
+                IF (dist <= cutoff .AND. dist > func_tol) THEN
+                    arg = (dist - width) / spread
+                    fact = -EXP(-arg**2)
+                    !
+                    !$acc loop seq
+                    DO j = 1, 3
+                        !
+                        !$acc loop seq
+                        DO k = 1, 3
+                            tmp = -r(j) * r(k) * (1.D0 / dist + 2.D0 * arg / spread)
+                            !
+                            IF (j == k) tmp = tmp + dist
+                            !
+                            hess(j, k, i) = hess(j, k, i) + fact * tmp / dist**2 * scale
+                        END DO
+                        !
+                    END DO
+                    !
+                END IF
+                !
+            END IF
+            !
+        END DO
+        !
+        !$acc exit data copyout(hess)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_hessian_kernel
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
