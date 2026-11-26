@@ -131,6 +131,7 @@ MODULE class_cell
         PROCEDURE :: ir2coords
         PROCEDURE :: grid_parameters
         PROCEDURE :: grid_box
+        PROCEDURE :: grid_boxes_overlap
         PROCEDURE :: map_to_gridx
         PROCEDURE :: planar_average
         PROCEDURE :: running_average
@@ -799,6 +800,45 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE grid_box
+    !------------------------------------------------------------------------------------
+    !>
+    !! True unless the two boxes of grid indices (see grid_box) have no grid point in
+    !! common. Along each direction a box is a range of indices on a ring of nr
+    !! points; two ranges are disjoint only if neither contains the start of the
+    !! other. The boxes share no point if they are disjoint along any direction.
+    !!
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION grid_boxes_overlap(this, lo1, cnt1, lo2, cnt2)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_cell), INTENT(IN) :: this
+        INTEGER, INTENT(IN) :: lo1(3), cnt1(3), lo2(3), cnt2(3)
+        !
+        INTEGER :: l, n
+        !
+        !--------------------------------------------------------------------------------
+        !
+        grid_boxes_overlap = .TRUE.
+        !
+        DO l = 1, 3
+            n = this%nr(l)
+            !
+            IF (cnt1(l) >= n .OR. cnt2(l) >= n) CYCLE
+            !
+            IF (MODULO(lo2(l) - lo1(l), n) < cnt1(l)) CYCLE
+            !
+            IF (MODULO(lo1(l) - lo2(l), n) < cnt2(l)) CYCLE
+            !
+            grid_boxes_overlap = .FALSE.
+            !
+            EXIT
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION grid_boxes_overlap
     !------------------------------------------------------------------------------------
     !>
     !! Index, in the real-space grid of this process, of point (m1, m2, m3) of a box

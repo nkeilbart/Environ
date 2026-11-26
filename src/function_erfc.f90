@@ -53,6 +53,12 @@ MODULE class_function_erfc
     !>
     !!
     !------------------------------------------------------------------------------------
+    PUBLIC :: erfc_gradient_times_others
+    !
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
     TYPE, EXTENDS(environ_function), PUBLIC :: environ_function_erfc
         !--------------------------------------------------------------------------------
         !
@@ -1342,6 +1348,232 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_hessian_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates the gradient of function number index multiplied by the values of
+    !! all the other functions of the array,
+    !!
+    !!     partial = \grad f_index * \prod_{k /= index} f_k
+    !!
+    !! which is what the derivative of a product of functions (the soft-sphere
+    !! boundary) with respect to the position of one of them requires. All the
+    !! functions must be centered on a point (dim = 0).
+    !!
+    !! It gives the same values as generating the gradient of f_index and
+    !! multiplying it by each of the other functions generated over the whole grid,
+    !! one after the other, but the work is limited to the box of grid points where
+    !! the gradient does not vanish, and to the functions that can differ from
+    !! their constant value in that box: those whose own box overlaps it. A function
+    !! is only left out if that constant value is exactly one.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_gradient_times_others(funcs, index, cell, partial)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(environ_function_erfc), INTENT(IN) :: funcs(:)
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_cell), INTENT(IN) :: cell
+        !
+        REAL(DP), INTENT(INOUT) :: partial(3, cell%nnr)
+        !
+        INTEGER :: k, n, nnb, ngrid(8)
+        REAL(DP) :: step(3), gscale
+        !
+        INTEGER, ALLOCATABLE :: lo(:, :), cnt(:, :), nb(:)
+        REAL(DP), ALLOCATABLE :: pos(:, :), width(:), spread(:), cutoff(:)
+        REAL(DP), ALLOCATABLE :: vzero(:), dscale(:)
+        !
+        CHARACTER(LEN=80) :: routine = 'erfc_gradient_times_others'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        n = SIZE(funcs)
+        !
+        IF (index < 1 .OR. index > n) CALL io%error(routine, "Index out of bound", 1)
+        !
+        ALLOCATE (lo(3, n), cnt(3, n), nb(n))
+        ALLOCATE (pos(3, n), width(n), spread(n), cutoff(n), vzero(n), dscale(n))
+        !
+        !--------------------------------------------------------------------------------
+        ! Parameters of the functions, as set by density_of_function
+        !
+        DO k = 1, n
+            !
+            IF (funcs(k)%dim /= 0) &
+                CALL io%error(routine, "Only for functions centered on a point", 1)
+            !
+            IF (funcs(k)%axis < 1 .OR. funcs(k)%axis > 3) &
+                CALL io%error(routine, "Wrong value of axis", 1)
+            !
+            pos(:, k) = funcs(k)%pos
+            width(k) = funcs(k)%width
+            spread(k) = funcs(k)%spread
+            cutoff(k) = erfc_cutoff(funcs(k))
+            !
+            vzero(k) = 0.D0
+            !
+            IF (funcs(k)%f_type == 4) vzero(k) = funcs(k)%volume
+            !
+            dscale(k) = funcs(k)%get_charge(cell) / funcs(k)%erfcvolume(cell) * 0.5D0
+            !
+            CALL cell%grid_box(pos(:, k), cutoff(k), funcs(k)%dim, lo(:, k), cnt(:, k))
+            !
+        END DO
+        !
+        gscale = funcs(index)%get_charge(cell) / funcs(index)%erfcvolume(cell) / &
+                 sqrtpi / funcs(index)%spread
+        ! scaling factor of the gradient, as set by gradient_of_function
+        !
+        !--------------------------------------------------------------------------------
+        ! Functions that have to be evaluated in the box of function index, in the
+        ! order in which they are multiplied
+        !
+        nnb = 0
+        !
+        DO k = 1, n
+            !
+            IF (k == index) CYCLE
+            !
+            IF (vzero(k) == 1.D0) THEN
+                !
+                IF (.NOT. cell%grid_boxes_overlap(lo(:, index), cnt(:, index), &
+                                                  lo(:, k), cnt(:, k))) CYCLE
+                !
+            END IF
+            !
+            nnb = nnb + 1
+            nb(nnb) = k
+        END DO
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_gradient_times_others_kernel(cell%nnr, cell%ir_end, ngrid, step, &
+                                               cell%at, cell%bg, cell%origin, &
+                                               cell%corners, lo(:, index), &
+                                               cnt(:, index), index, gscale, n, nnb, &
+                                               nb, pos, width, spread, cutoff, vzero, &
+                                               dscale, partial)
+        !
+        DEALLOCATE (lo, cnt, nb, pos, width, spread, cutoff, vzero, dscale)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_times_others
+    !------------------------------------------------------------------------------------
+    !>
+    !! partial = gradient of function number indx, times the values of the functions
+    !! nb(1:nnb), on the box (lo, cnt) of the former; zero elsewhere
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_gradient_times_others_kernel(nnr, ir_end, ngrid, step, at, bg, &
+                                                 origin, corners, lo, cnt, indx, &
+                                                 gscale, n, nnb, nb, pos, width, &
+                                                 spread, cutoff, vzero, dscale, partial)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3), indx, n, nnb, nb(n)
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: gscale
+        REAL(DP), INTENT(IN) :: pos(3, n), width(n), spread(n), cutoff(n)
+        REAL(DP), INTENT(IN) :: vzero(n), dscale(n)
+        !
+        REAL(DP), INTENT(INOUT) :: partial(3, nnr)
+        !
+        INTEGER :: i, k, m, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), rk(3), r2, dist, arg, fact, val, sk, p1, p2, p3
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc enter data create(partial)
+        !
+        !$acc parallel loop present(partial)
+        DO i = 1, nnr
+            partial(1, i) = 0.D0
+            partial(2, i) = 0.D0
+            partial(3, i) = 0.D0
+        END DO
+        !
+        !$acc parallel loop collapse(3) present(partial) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners) &
+        !$acc & copyin(nb, pos, width, spread, cutoff, vzero, dscale) &
+        !$acc & private(i, k, m, r, rk, r2, physical, dist, arg, fact, val, sk) &
+        !$acc & private(p1, p2, p3)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, 0, &
+                                            1, pos(:, indx), r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff(indx) .OR. dist <= func_tol) CYCLE
+                    !
+                    !--------------------------------------------------------------------
+                    ! Gradient of the error function
+                    !
+                    arg = (dist - width(indx)) / spread(indx)
+                    fact = -EXP(-arg**2)
+                    p1 = fact * r(1) / dist * gscale
+                    p2 = fact * r(2) / dist * gscale
+                    p3 = fact * r(3) / dist * gscale
+                    !
+                    !--------------------------------------------------------------------
+                    ! Times the other functions; they keep their constant value beyond
+                    ! their cutoff and on the points that are not generated (i > ir_end)
+                    !
+                    !$acc loop seq
+                    DO m = 1, nnb
+                        k = nb(m)
+                        sk = vzero(k)
+                        !
+                        IF (i <= ir_end) THEN
+                            !
+                            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, &
+                                                    corners, 0, 1, pos(:, k), rk, r2, &
+                                                    physical)
+                            !
+                            dist = SQRT(r2)
+                            !
+                            IF (dist <= cutoff(k)) THEN
+                                arg = (dist - width(k)) / spread(k)
+                                val = environ_erfc(arg)
+                                sk = sk + dscale(k) * val
+                            END IF
+                            !
+                        END IF
+                        !
+                        p1 = p1 * sk
+                        p2 = p2 * sk
+                        p3 = p3 * sk
+                    END DO
+                    !
+                    partial(1, i) = p1
+                    partial(2, i) = p2
+                    partial(3, i) = p3
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !$acc exit data copyout(partial)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_times_others_kernel
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !

@@ -665,6 +665,7 @@ CONTAINS
         INTEGER, POINTER :: nat
         !
         INTEGER :: i, j
+        LOGICAL :: done
         TYPE(environ_density) :: denlocal
         !
         CHARACTER(LEN=80) :: routine = 'calc_dboundary_dions'
@@ -680,23 +681,52 @@ CONTAINS
         IF (this%soft_spheres%number == 0) &
             CALL io%error(routine, "Missing details of ionic boundary", 1)
         !
-        CALL this%soft_spheres%array(index)%gradient(partial, .TRUE.)
+        !--------------------------------------------------------------------------------
+        ! Soft spheres (error functions centered on the ions): the gradient of the
+        ! sphere of this ion times the other spheres is computed in one go, only
+        ! where the gradient does not vanish and only with the spheres that reach
+        ! that region
         !
-        CALL denlocal%init(partial%cell)
+        done = .FALSE.
         !
-        DO i = 1, nat
+        SELECT TYPE (spheres => this%soft_spheres%array)
             !
-            IF (i == index) CYCLE
+        TYPE IS (environ_function_erfc)
             !
-            CALL this%soft_spheres%array(i)%density(denlocal, .TRUE.)
+            IF (ALL(spheres%dim == 0)) THEN
+                !
+                CALL erfc_gradient_times_others(spheres, index, partial%cell, &
+                                                partial%of_r)
+                !
+                done = .TRUE.
+            END IF
             !
-            DO j = 1, 3
-                partial%of_r(j, :) = partial%of_r(j, :) * denlocal%of_r
+        END SELECT
+        !
+        !--------------------------------------------------------------------------------
+        ! Any other kind of function: generate each of them over the whole grid
+        !
+        IF (.NOT. done) THEN
+            !
+            CALL this%soft_spheres%array(index)%gradient(partial, .TRUE.)
+            !
+            CALL denlocal%init(partial%cell)
+            !
+            DO i = 1, nat
+                !
+                IF (i == index) CYCLE
+                !
+                CALL this%soft_spheres%array(i)%density(denlocal, .TRUE.)
+                !
+                DO j = 1, 3
+                    partial%of_r(j, :) = partial%of_r(j, :) * denlocal%of_r
+                END DO
+                !
             END DO
             !
-        END DO
-        !
-        CALL denlocal%destroy()
+            CALL denlocal%destroy()
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dboundary_dions
