@@ -797,13 +797,37 @@ CONTAINS
     !
     ! Used when the function is generated directly on the real-space grid, without
     ! the distances stored by a previous call. Each *_on_grid routine sets the
-    ! parameters of the function and calls a plain-array kernel that loops over the
-    ! grid, offloaded with OpenACC. The position of each point is computed from its
+    ! parameters of the function and calls a plain-array kernel, offloaded with
+    ! OpenACC.
+    !
+    ! The function is exactly constant beyond its cutoff (erfc_cutoff), so the
+    ! kernels only visit a box of grid points around the function (cell%grid_box)
+    ! instead of the whole grid, and apply the same test on the distance as before
+    ! to the points they visit. The position of each point is computed from its
     ! index (cell_grid_distance), so that only the result is exchanged with the
     ! device: it is created there when it starts from a constant, copied in when the
     ! function is added to its current values, and copied out at the end.
     !
     !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Distance from the center beyond which the function is not evaluated: the only
+    !! place where this is defined for the generation on the grid
+    !!
+    !------------------------------------------------------------------------------------
+    REAL(DP) FUNCTION erfc_cutoff(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_function_erfc), INTENT(IN) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        erfc_cutoff = 5.D0 * this%spread + this%width
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION erfc_cutoff
     !------------------------------------------------------------------------------------
     !>
     !!
@@ -820,8 +844,8 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: dens(cell%nnr)
         !
-        INTEGER :: ngrid(7)
-        REAL(DP) :: step(3), scale, chargeanalytic, local_charge, integral
+        INTEGER :: ngrid(8), lo(3), cnt(3)
+        REAL(DP) :: step(3), cutoff, scale, chargeanalytic, local_charge, integral
         !
         !--------------------------------------------------------------------------------
         !
@@ -834,10 +858,14 @@ CONTAINS
         !
         CALL cell%grid_parameters(ngrid, step)
         !
-        CALL erfc_density_kernel(lzero, vzero, cell%ir_end, cell%nnr, ngrid, step, &
-                                 cell%at, cell%bg, cell%origin, cell%corners, this%dim, &
-                                 this%axis, this%pos, this%spread, this%width, scale, &
-                                 integral, dens)
+        cutoff = erfc_cutoff(this)
+        !
+        CALL cell%grid_box(this%pos, cutoff, this%dim, lo, cnt)
+        !
+        CALL erfc_density_kernel(lzero, vzero, cell%ir_end, cell%nnr, ngrid, lo, cnt, &
+                                 step, cell%at, cell%bg, cell%origin, cell%corners, &
+                                 this%dim, this%axis, this%pos, this%spread, &
+                                 this%width, cutoff, scale, integral, dens)
         !
         !--------------------------------------------------------------------------------
         ! Check integral of function is consistent with analytic one
@@ -866,8 +894,8 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: grad(3, cell%nnr)
         !
-        INTEGER :: ngrid(7)
-        REAL(DP) :: step(3), scale
+        INTEGER :: ngrid(8), lo(3), cnt(3)
+        REAL(DP) :: step(3), cutoff, scale
         !
         !--------------------------------------------------------------------------------
         !
@@ -877,9 +905,14 @@ CONTAINS
         !
         CALL cell%grid_parameters(ngrid, step)
         !
-        CALL erfc_gradient_kernel(lzero, cell%nnr, ngrid, step, cell%at, cell%bg, &
-                                  cell%origin, cell%corners, this%dim, this%axis, &
-                                  this%pos, this%spread, this%width, scale, grad)
+        cutoff = erfc_cutoff(this)
+        !
+        CALL cell%grid_box(this%pos, cutoff, this%dim, lo, cnt)
+        !
+        CALL erfc_gradient_kernel(lzero, cell%nnr, ngrid, lo, cnt, step, cell%at, &
+                                 cell%bg, cell%origin, cell%corners, this%dim, this%axis, &
+                                 this%pos, this%spread, this%width, cutoff, scale, &
+                                 grad)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_gradient_on_grid
@@ -898,8 +931,8 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: lapl(cell%nnr)
         !
-        INTEGER :: ngrid(7)
-        REAL(DP) :: step(3), scale
+        INTEGER :: ngrid(8), lo(3), cnt(3)
+        REAL(DP) :: step(3), cutoff, scale
         !
         CHARACTER(LEN=80) :: routine = 'erfc_laplacian_on_grid'
         !
@@ -914,9 +947,14 @@ CONTAINS
         !
         CALL cell%grid_parameters(ngrid, step)
         !
-        CALL erfc_laplacian_kernel(lzero, cell%nnr, ngrid, step, cell%at, cell%bg, &
-                                   cell%origin, cell%corners, this%dim, this%axis, &
-                                   this%pos, this%spread, this%width, scale, lapl)
+        cutoff = erfc_cutoff(this)
+        !
+        CALL cell%grid_box(this%pos, cutoff, this%dim, lo, cnt)
+        !
+        CALL erfc_laplacian_kernel(lzero, cell%nnr, ngrid, lo, cnt, step, cell%at, &
+                                 cell%bg, cell%origin, cell%corners, this%dim, this%axis, &
+                                 this%pos, this%spread, this%width, cutoff, scale, &
+                                 lapl)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_laplacian_on_grid
@@ -935,8 +973,8 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: hess(3, 3, cell%nnr)
         !
-        INTEGER :: ngrid(7)
-        REAL(DP) :: step(3), scale
+        INTEGER :: ngrid(8), lo(3), cnt(3)
+        REAL(DP) :: step(3), cutoff, scale
         !
         !--------------------------------------------------------------------------------
         !
@@ -946,9 +984,14 @@ CONTAINS
         !
         CALL cell%grid_parameters(ngrid, step)
         !
-        CALL erfc_hessian_kernel(lzero, cell%nnr, ngrid, step, cell%at, cell%bg, &
-                                 cell%origin, cell%corners, this%dim, this%axis, &
-                                 this%pos, this%spread, this%width, scale, hess)
+        cutoff = erfc_cutoff(this)
+        !
+        CALL cell%grid_box(this%pos, cutoff, this%dim, lo, cnt)
+        !
+        CALL erfc_hessian_kernel(lzero, cell%nnr, ngrid, lo, cnt, step, cell%at, &
+                                 cell%bg, cell%origin, cell%corners, this%dim, this%axis, &
+                                 this%pos, this%spread, this%width, cutoff, scale, &
+                                 hess)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_hessian_on_grid
@@ -958,24 +1001,26 @@ CONTAINS
     !! total = sum of the erfc values
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE erfc_density_kernel(lzero, vzero, n, nnr, ngrid, step, at, bg, origin, &
-                                   corners, dim, axis, pos, spread, width, scale, total, &
-                                   dens)
+    SUBROUTINE erfc_density_kernel(lzero, vzero, n, nnr, ngrid, lo, cnt, step, at, bg, &
+                                   origin, corners, dim, axis, pos, spread, width, cutoff, &
+                                   scale, total, dens)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         LOGICAL, INTENT(IN) :: lzero
-        INTEGER, INTENT(IN) :: n, nnr, ngrid(7), dim, axis
-        REAL(DP), INTENT(IN) :: vzero, step(3), at(3, 3), bg(3, 3), origin(3)
-        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        INTEGER, INTENT(IN) :: n, nnr
+        REAL(DP), INTENT(IN) :: vzero
+        INTEGER, INTENT(IN) :: ngrid(8), lo(3), cnt(3), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, cutoff, scale
         !
         REAL(DP), INTENT(OUT) :: total
         REAL(DP), INTENT(INOUT) :: dens(nnr)
         !
-        INTEGER :: i
+        INTEGER :: i, m1, m2, m3
         LOGICAL :: physical
-        REAL(DP) :: r(3), r2, dist, arg, val, cutoff
+        REAL(DP) :: r(3), r2, dist, arg, val
         !
         !--------------------------------------------------------------------------------
         !
@@ -993,29 +1038,38 @@ CONTAINS
         END IF
         !
         total = 0.D0
-        cutoff = 5.D0 * spread + width
         !
-        !$acc parallel loop present(dens) &
-        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
-        !$acc & private(r, r2, physical, dist, arg, val) reduction(+:total)
-        DO i = 1, n
+        !$acc parallel loop collapse(3) present(dens) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, val) reduction(+:total)
+        DO m3 = 0, cnt(3) - 1
             !
-            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
-                                    pos, r, r2, physical)
-            ! compute minimum distance using minimum image convention
-            !
-            IF (physical) THEN
-                dist = SQRT(r2)
+            DO m2 = 0, cnt(2) - 1
                 !
-                IF (dist <= cutoff) THEN
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > n) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, &
+                                            dim, axis, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff) CYCLE
+                    !
                     arg = (dist - width) / spread
                     val = environ_erfc(arg) ! compute error function
                     total = total + val
                     dens(i) = dens(i) + scale * val
                     ! rescale generated function to obtain the requested integral
-                END IF
+                    !
+                END DO
                 !
-            END IF
+            END DO
             !
         END DO
         !
@@ -1028,22 +1082,24 @@ CONTAINS
     !! grad = grad + scale * gradient of the error function
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE erfc_gradient_kernel(lzero, nnr, ngrid, step, at, bg, origin, corners, &
-                                    dim, axis, pos, spread, width, scale, grad)
+    SUBROUTINE erfc_gradient_kernel(lzero, nnr, ngrid, lo, cnt, step, at, bg, origin, &
+                                   corners, dim, axis, pos, spread, width, cutoff, &
+                                   scale, grad)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         LOGICAL, INTENT(IN) :: lzero
-        INTEGER, INTENT(IN) :: nnr, ngrid(7), dim, axis
+        INTEGER, INTENT(IN) :: nnr
+        INTEGER, INTENT(IN) :: ngrid(8), lo(3), cnt(3), dim, axis
         REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
-        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, cutoff, scale
         !
         REAL(DP), INTENT(INOUT) :: grad(3, nnr)
         !
-        INTEGER :: i
+        INTEGER :: i, m1, m2, m3
         LOGICAL :: physical
-        REAL(DP) :: r(3), r2, dist, arg, fact, cutoff
+        REAL(DP) :: r(3), r2, dist, arg, fact
         !
         !--------------------------------------------------------------------------------
         !
@@ -1062,29 +1118,37 @@ CONTAINS
             !$acc enter data copyin(grad)
         END IF
         !
-        cutoff = 5.D0 * spread + width
-        !
-        !$acc parallel loop present(grad) &
-        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
-        !$acc & private(r, r2, physical, dist, arg, fact)
-        DO i = 1, nnr
+        !$acc parallel loop collapse(3) present(grad) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, fact)
+        DO m3 = 0, cnt(3) - 1
             !
-            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
-                                    pos, r, r2, physical)
-            ! compute minimum distance using minimum image convention
-            !
-            IF (physical) THEN
-                dist = SQRT(r2)
+            DO m2 = 0, cnt(2) - 1
                 !
-                IF (dist <= cutoff .AND. dist > func_tol) THEN
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, &
+                                            dim, axis, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff .OR. dist <= func_tol) CYCLE
+                    !
                     arg = (dist - width) / spread
                     fact = -EXP(-arg**2)
                     grad(1, i) = grad(1, i) + fact * r(1) / dist * scale
                     grad(2, i) = grad(2, i) + fact * r(2) / dist * scale
                     grad(3, i) = grad(3, i) + fact * r(3) / dist * scale
-                END IF
+                    !
+                END DO
                 !
-            END IF
+            END DO
             !
         END DO
         !
@@ -1097,22 +1161,24 @@ CONTAINS
     !! lapl = lapl + scale * laplacian of the error function
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE erfc_laplacian_kernel(lzero, nnr, ngrid, step, at, bg, origin, corners, &
-                                     dim, axis, pos, spread, width, scale, lapl)
+    SUBROUTINE erfc_laplacian_kernel(lzero, nnr, ngrid, lo, cnt, step, at, bg, origin, &
+                                   corners, dim, axis, pos, spread, width, cutoff, &
+                                   scale, lapl)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         LOGICAL, INTENT(IN) :: lzero
-        INTEGER, INTENT(IN) :: nnr, ngrid(7), dim, axis
+        INTEGER, INTENT(IN) :: nnr
+        INTEGER, INTENT(IN) :: ngrid(8), lo(3), cnt(3), dim, axis
         REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
-        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, cutoff, scale
         !
         REAL(DP), INTENT(INOUT) :: lapl(nnr)
         !
-        INTEGER :: i
+        INTEGER :: i, m1, m2, m3
         LOGICAL :: physical
-        REAL(DP) :: r(3), r2, dist, arg, val, cutoff
+        REAL(DP) :: r(3), r2, dist, arg, val
         !
         !--------------------------------------------------------------------------------
         !
@@ -1129,21 +1195,28 @@ CONTAINS
             !$acc enter data copyin(lapl)
         END IF
         !
-        cutoff = 5.D0 * spread + width
-        !
-        !$acc parallel loop present(lapl) &
-        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
-        !$acc & private(r, r2, physical, dist, arg, val)
-        DO i = 1, nnr
+        !$acc parallel loop collapse(3) present(lapl) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, val)
+        DO m3 = 0, cnt(3) - 1
             !
-            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
-                                    pos, r, r2, physical)
-            ! compute minimum distance using minimum image convention
-            !
-            IF (physical) THEN
-                dist = SQRT(r2)
+            DO m2 = 0, cnt(2) - 1
                 !
-                IF (dist <= cutoff) THEN
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, &
+                                            dim, axis, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff) CYCLE
+                    !
                     arg = (dist - width) / spread
                     val = 0.D0
                     !
@@ -1162,9 +1235,10 @@ CONTAINS
                     END IF
                     !
                     lapl(i) = lapl(i) + val * scale
-                END IF
+                    !
+                END DO
                 !
-            END IF
+            END DO
             !
         END DO
         !
@@ -1177,22 +1251,24 @@ CONTAINS
     !! hess = hess + scale * hessian of the error function
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE erfc_hessian_kernel(lzero, nnr, ngrid, step, at, bg, origin, corners, &
-                                   dim, axis, pos, spread, width, scale, hess)
+    SUBROUTINE erfc_hessian_kernel(lzero, nnr, ngrid, lo, cnt, step, at, bg, origin, &
+                                   corners, dim, axis, pos, spread, width, cutoff, &
+                                   scale, hess)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         LOGICAL, INTENT(IN) :: lzero
-        INTEGER, INTENT(IN) :: nnr, ngrid(7), dim, axis
+        INTEGER, INTENT(IN) :: nnr
+        INTEGER, INTENT(IN) :: ngrid(8), lo(3), cnt(3), dim, axis
         REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3)
-        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, scale
+        REAL(DP), INTENT(IN) :: corners(3, 8), pos(3), spread, width, cutoff, scale
         !
         REAL(DP), INTENT(INOUT) :: hess(3, 3, nnr)
         !
-        INTEGER :: i, j, k
+        INTEGER :: i, j, k, m1, m2, m3
         LOGICAL :: physical
-        REAL(DP) :: r(3), r2, dist, arg, tmp, fact, cutoff
+        REAL(DP) :: r(3), r2, dist, arg, tmp, fact
         !
         !--------------------------------------------------------------------------------
         !
@@ -1217,21 +1293,28 @@ CONTAINS
             !$acc enter data copyin(hess)
         END IF
         !
-        cutoff = 5.D0 * spread + width
-        !
-        !$acc parallel loop present(hess) &
-        !$acc & copyin(ngrid, step, at, bg, origin, corners, pos) &
-        !$acc & private(r, r2, physical, dist, arg, tmp, fact, j, k)
-        DO i = 1, nnr
+        !$acc parallel loop collapse(3) present(hess) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, tmp, fact, j, k)
+        DO m3 = 0, cnt(3) - 1
             !
-            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, dim, axis, &
-                                    pos, r, r2, physical)
-            ! compute minimum distance using minimum image convention
-            !
-            IF (physical) THEN
-                dist = SQRT(r2)
+            DO m2 = 0, cnt(2) - 1
                 !
-                IF (dist <= cutoff .AND. dist > func_tol) THEN
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, &
+                                            dim, axis, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff .OR. dist <= func_tol) CYCLE
+                    !
                     arg = (dist - width) / spread
                     fact = -EXP(-arg**2)
                     !
@@ -1249,9 +1332,9 @@ CONTAINS
                         !
                     END DO
                     !
-                END IF
+                END DO
                 !
-            END IF
+            END DO
             !
         END DO
         !

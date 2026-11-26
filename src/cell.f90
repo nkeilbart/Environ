@@ -49,7 +49,7 @@ MODULE class_cell
     !
     PRIVATE
     !
-    PUBLIC :: cell_grid_distance
+    PUBLIC :: cell_grid_distance, cell_box_index
     !
     !------------------------------------------------------------------------------------
     !>
@@ -130,6 +130,7 @@ MODULE class_cell
         PROCEDURE :: ir2ijk
         PROCEDURE :: ir2coords
         PROCEDURE :: grid_parameters
+        PROCEDURE :: grid_box
         PROCEDURE :: map_to_gridx
         PROCEDURE :: planar_average
         PROCEDURE :: running_average
@@ -702,7 +703,7 @@ CONTAINS
         !
         CLASS(environ_cell), INTENT(IN) :: this
         !
-        INTEGER, INTENT(OUT) :: ngrid(7)
+        INTEGER, INTENT(OUT) :: ngrid(8)
         REAL(DP), INTENT(OUT) :: step(3)
         !
         !--------------------------------------------------------------------------------
@@ -712,6 +713,7 @@ CONTAINS
         ngrid(3) = this%j0
         ngrid(4) = this%k0
         ngrid(5:7) = this%nr
+        ngrid(8) = this%dfft%my_nr3p
         !
         step(1) = this%in1
         step(2) = this%in2
@@ -719,6 +721,115 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE grid_parameters
+    !------------------------------------------------------------------------------------
+    !>
+    !! Returns a box of grid indices that contains every grid point within radius of
+    !! pos or of any of its periodic images: along direction l the indices are
+    !! MODULO(lo(l) + m, nr(l)) for m = 0, ..., cnt(l) - 1, each index once.
+    !!
+    !! A point at displacement r from an image of pos has fractional coordinates that
+    !! differ from those of pos by at most |r| times the norm of the corresponding
+    !! reciprocal vector (whatever the shape of the cell), which gives the half width
+    !! of the box. The box is padded by one point on each side against rounding, and
+    !! covers the whole direction as soon as it would wrap onto itself. Functions
+    !! that are not centered on a point (dim /= 0) extend over the whole cell.
+    !!
+    !! The box only selects which points are visited: the caller still applies its
+    !! own test on the distance, so a box that is larger than needed changes nothing.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE grid_box(this, pos, radius, dim, lo, cnt)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_cell), INTENT(IN) :: this
+        REAL(DP), INTENT(IN) :: pos(3), radius
+        INTEGER, INTENT(IN) :: dim
+        !
+        INTEGER, INTENT(OUT) :: lo(3), cnt(3)
+        !
+        INTEGER :: l, n
+        REAL(DP) :: c, h
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO l = 1, 3
+            n = this%nr(l)
+            !
+            !----------------------------------------------------------------------------
+            ! Default: the whole direction
+            !
+            lo(l) = 0
+            cnt(l) = n
+            !
+            IF (dim /= 0) CYCLE
+            !
+            !----------------------------------------------------------------------------
+            ! Position of the center and half width of the box, in grid points
+            !
+            c = (pos(1) - this%origin(1)) * this%bg(1, l) + &
+                (pos(2) - this%origin(2)) * this%bg(2, l) + &
+                (pos(3) - this%origin(3)) * this%bg(3, l)
+            !
+            c = (c - FLOOR(c)) * DBLE(n)
+            !
+            h = radius * SQRT(this%bg(1, l)**2 + this%bg(2, l)**2 + this%bg(3, l)**2) * &
+                DBLE(n)
+            !
+            !----------------------------------------------------------------------------
+            ! Keep the whole direction unless the padded box is safely smaller than
+            ! it; written so that a NaN in c or h also keeps the whole direction
+            !
+            IF (.NOT. (c >= 0.D0 .AND. c <= DBLE(n))) CYCLE
+            !
+            IF (.NOT. (h >= 0.D0 .AND. 2.D0 * h + 4.D0 < DBLE(n))) CYCLE
+            !
+            lo(l) = FLOOR(c - h) - 1
+            cnt(l) = CEILING(c + h) + 1 - lo(l) + 1
+            !
+            IF (cnt(l) >= n) THEN
+                lo(l) = 0
+                cnt(l) = n
+            ELSE
+                lo(l) = MODULO(lo(l), n)
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE grid_box
+    !------------------------------------------------------------------------------------
+    !>
+    !! Index, in the real-space grid of this process, of point (m1, m2, m3) of a box
+    !! returned by grid_box, or 0 if the point belongs to another process (see
+    !! grid_parameters for ngrid). Inverse of ir2ijk.
+    !!
+    !------------------------------------------------------------------------------------
+    INTEGER FUNCTION cell_box_index(m1, m2, m3, lo, ngrid)
+        !--------------------------------------------------------------------------------
+        !$acc routine seq
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: m1, m2, m3, lo(3), ngrid(8)
+        !
+        INTEGER :: i, j, k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        i = MODULO(lo(1) + m1, ngrid(5))
+        j = MODULO(lo(2) + m2, ngrid(6)) - ngrid(3)
+        k = MODULO(lo(3) + m3, ngrid(7)) - ngrid(4)
+        !
+        IF (j < 0 .OR. j >= ngrid(2) .OR. k < 0 .OR. k >= ngrid(8)) THEN
+            cell_box_index = 0
+        ELSE
+            cell_box_index = 1 + i + ngrid(1) * (j + ngrid(2) * k)
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION cell_box_index
     !------------------------------------------------------------------------------------
     !>
     !! Minimum-image displacement r, and its square modulus r2, of grid point ir from
@@ -737,7 +848,7 @@ CONTAINS
         !
         IMPLICIT NONE
         !
-        INTEGER, INTENT(IN) :: ir, ngrid(7), dim, axis
+        INTEGER, INTENT(IN) :: ir, ngrid(8), dim, axis
         REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
         REAL(DP), INTENT(IN) :: pos(3)
         !
