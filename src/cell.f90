@@ -875,10 +875,14 @@ CONTAINS
     !! Minimum-image displacement r, and its square modulus r2, of grid point ir from
     !! pos, for a function of dimensionality dim along axis.
     !!
-    !! Same result as get_min_distance, but it only takes plain arguments (see
+    !! Same quantity as get_min_distance, but it only takes plain arguments (see
     !! grid_parameters), so that it can be called for every grid point inside an
     !! OpenACC region: the position of the point is computed from its index as in
     !! ir2coords instead of being read from the stored coordinates.
+    !!
+    !! The operations are not in the same order as in get_min_distance, so the two
+    !! agree up to rounding, not bit for bit. Doc/gpu-kernels.md gives the measured
+    !! differences and the steps to read the stored coordinates instead.
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE cell_grid_distance(ir, ngrid, step, at, bg, origin, corners, dim, axis, &

@@ -1,0 +1,189 @@
+# Grid kernels: numerical agreement and reproducibility
+
+This note records where the kernels that generate functions on the real-space grid
+(soft-sphere boundary, smeared ions) differ numerically from the loops they replaced,
+how large the differences were measured to be, and what to change if exact agreement
+with the stored-coordinate arithmetic is ever required. It also explains why two runs
+of the same CPU binary can give different last digits, which has a separate cause.
+
+## What the kernels do differently
+
+The kernels are in `src/function_erfc.f90` (`erfc_*` routines under "GENERATION ON THE
+GRID") and `src/function_gaussian.f90` (`gaussian_density_kernel`,
+`gaussian_gradient_kernel`). Compared with the loops they replaced:
+
+1. **Positions are computed, not read.** The original loops call
+   `cell%get_min_distance`, which reads the position of a grid point from
+   `cell%coords(:, ir)` and applies `displacement` and `minimum_image`. The kernels
+   call `cell_grid_distance` (`src/cell.f90`), which computes the position from the
+   index of the point, as `ir2coords` does, and then applies the same displacement and
+   minimum-image steps written out with scalar expressions. The mathematics is the
+   same; the order of the floating-point operations is not, so the distance can differ
+   in its last digits.
+
+2. **Only a box of points is visited.** `cell%grid_box` returns the grid indices
+   that can lie within the cutoff of a function, and the kernels loop over that box
+   instead of the whole grid. Every visited point still goes through the same test on
+   the distance as before, and points outside the box are beyond the cutoff, where the
+   function is exactly constant. This changes which points are visited, not the value
+   at any point.
+
+3. **The soft-sphere boundary is built sphere by sphere** (`erfc_product_boundary`),
+   and its force term is integrated where it is computed
+   (`erfc_gradient_times_others_integral`), instead of through whole-grid temporaries.
+   The products and sums are therefore accumulated in a different order.
+
+4. **On the device,** `EXP`, `SQRT` and the divisions are those of the device, and the
+   error function is evaluated by the routines in `src/function_erfc.f90` that are
+   marked `!$acc routine seq`.
+
+## Measured differences from the original loops
+
+Reference: the original whole-grid loops with stored coordinates. Other side: the
+kernels. Both were evaluated in the same run on the same input and compared element
+by element. Boundary and density figures are the largest difference in any element
+divided by the largest absolute value in the array; force figures are absolute.
+
+| Quantity | CPU (gfortran 15.2) | GPU (nvfortran 26.11) |
+|---|---|---|
+| Smeared-ion Gaussians (density) | 1.3e-14 | 2e-16 |
+| Soft-sphere boundary function | 1.5e-14 | 1.3e-15 |
+| Gradient of the boundary | 1.9e-14 | 5e-11 |
+| Laplacian of the boundary | 4e-14 | 4e-11 |
+| Surface derivative (`dsurface`) | 1.1e-11 | 1.3e-11 |
+| Force integrals | 1.0e-16 Ry/bohr | 6.4e-16 Ry/bohr |
+
+Inputs: every input of the two test suites (`tests/`), plus cells chosen to stress
+the box logic: a 20 bohr cube, cells barely larger than the cutoff, triclinic, 60 and
+130 degree skewed, hexagonal, a slab, and atoms far outside the cell. CPU runs used 1,
+3 and 4 MPI ranks; GPU runs used 1 rank.
+
+Reading of the table:
+
+- The boundary function, the Gaussians and the force integrals agree at rounding
+  level.
+- The derivatives agree to about 1e-11, which is more than rounding. The probable
+  cause, **not isolated by a dedicated test**, is the hard cutoff of the function: at
+  the cutoff radius (`erfc_cutoff`, 5 spreads beyond the width) the gradient is still
+  about exp(-25) = 1.4e-11 and is then set to zero. A grid point that sits on that
+  radius can fall inside with one way of computing its position and outside with the
+  other. This truncation is in the original code; the kernels only expose it through
+  last-digit differences in the distance.
+- With gfortran part of the last-digit difference comes from floating-point
+  contraction (fused multiply-add), which the compiler applies differently to the two
+  forms of the same expression. Building with `-ffp-contract=off` is the way to
+  separate that from a real change when comparing two versions on the CPU.
+
+### What was compared with what
+
+Two kinds of check were made during the work, and they should not be confused:
+
+- **Kernel against kernel.** When the box (`grid_box`), the sphere-by-sphere product
+  and the in-place force integral were introduced, each new kernel was compared with
+  the previous whole-grid kernel. Those comparisons show that the box and the
+  restructuring lose no point; they say nothing about the original loops.
+- **Kernel against the original loops.** The table above. This is the measurement
+  that states the deviation from the code before the port.
+
+## Why positions are computed
+
+Reading stored coordinates inside the kernels would require `cell%coords` and
+`cell%ir` on the device: 3 reals and 1 integer, 28 bytes per grid point, for each cell
+(twice that when the environment cell differs from the system cell). Computing the
+position from the index needs no device memory. The differences above were judged
+acceptable on that basis.
+
+## How to switch the kernels to stored coordinates
+
+If agreement with the stored-coordinate arithmetic becomes necessary:
+
+1. **Put the coordinates on the device.** In `src/cell.f90`, at the end of
+   `update_environ_cell_coords`, add
+   `!$acc enter data copyin(this%coords, this%ir)` (or `!$acc update device(...)` if
+   they are already present, since the routine is called again when the cell
+   changes). In `destroy_environ_cell`, add
+   `!$acc exit data delete(this%coords, this%ir)` before the `DEALLOCATE` statements.
+
+2. **Add a distance routine that reads them.** Next to `cell_grid_distance`, add a
+   routine with `!$acc routine seq` that takes the stored position of the point
+   (`coords(:, ir)`) and `ir(ir)` instead of `ngrid`, `step` and `origin`, and returns
+   `r`, `r2` and `physical`. Its arithmetic must repeat `displacement` followed by
+   `minimum_image` exactly: `r = coords - pos`; the `dim`/`axis` projection;
+   `s = MATMUL(r, bg)`; `s = s - FLOOR(s)`; `r = MATMUL(at, s)`; then the search over
+   `corners(:, 2:8)`. The second half of `cell_grid_distance` is already that
+   sequence with the products written out; keep the same order of operations as
+   `MATMUL` if bit-for-bit agreement on the CPU is the goal.
+
+3. **Change the kernels.** Every call of `cell_grid_distance` in
+   `src/function_erfc.f90` and `src/function_gaussian.f90` is inside a kernel that
+   receives `ngrid`, `step`, `origin` as plain arguments from a driver. Pass
+   `cell%coords` and `cell%ir` from the drivers instead (as whole arrays: mapping a
+   section of an array next to the whole array fails on the device as "partially
+   present"), add them to the `present(...)` or data clauses of the kernels, and call
+   the new routine. `cell%grid_box` and `cell_box_index` are unaffected: they only
+   choose the points.
+
+4. **Measure again.** Reinstate the original loops next to the kernels in a
+   temporary build (they are in the history of `src/function_erfc.f90`,
+   `src/function_gaussian.f90` and `src/boundary_ionic.f90` before the commit
+   "Generate erfc functions on the grid with OpenACC kernels"), evaluate both in the
+   same call, and print the number of differing elements and the largest difference,
+   reduced over the MPI ranks:
+   `SUM(MERGE(1, 0, a /= b))` and `MAXVAL(ABS(a - b)) / MAXVAL(ABS(b))`.
+   Run both test suites and cells of the kinds listed above on the CPU and GPU
+   builds, with more than one rank on the CPU.
+
+What this would and would not achieve:
+
+- On the CPU the distances become those of the original code, provided the compiler
+  contracts the two copies of the arithmetic in the same way (check with
+  `-ffp-contract=off`). The different order of accumulation in the product and in the
+  force integral (item 3 of the first section) remains.
+- On the GPU the result still would not be bit-for-bit equal to the CPU result,
+  because `EXP` and the error function are evaluated by different code.
+
+## CPU runs are not reproducible to the last digit
+
+Two runs of the same CPU binary on the same input can give energies that differ by
+1e-7 to 1e-6 Ry (observed on a 96-atom soft-sphere system; among the small tests,
+`tests/pw_mt` with `neutral.in` and `dielectric-default.in` shows it within seconds).
+This predates the kernels and does not come from Environ:
+
+- QE's FFTW3 driver (`FFTXlib/src/fft_scalar.FFTW3.f90` in the QE tree) creates its
+  plans with `FFTW_MEASURE`. FFTW then times several algorithms at start-up and keeps
+  the fastest; the winner can change from run to run, and different algorithms round
+  differently. Every FFT can therefore differ in its last digit between runs.
+- Environ's iterative solvers stop when a residual falls below a tolerance. A
+  last-digit difference can change the iteration at which they stop, which turns
+  1e-15 into 1e-7 to 1e-6 Ry in the energy. Plain QE without Environ, with the same
+  binary, agreed to printed precision.
+- Ruled out by test: uninitialized memory (`MALLOC_PERTURB_`), address randomization,
+  and the number of MPI ranks (1 rank also varies).
+- The GPU build is reproducible: it uses the device FFT library.
+
+Consequences: CPU energies of two commits can only be compared down to about 1e-6 Ry
+with a normal build. Element-by-element checks made inside one run are not affected.
+
+### Workaround for validation runs
+
+Build QE with deterministic planning, in the QE source tree:
+
+```
+sed -i 's/FFTW_MEASURE/FFTW_ESTIMATE/g' FFTXlib/src/fft_scalar.FFTW3.f90
+cmake --build <build directory> --target pw
+git checkout -- FFTXlib/src/fft_scalar.FFTW3.f90
+```
+
+`FFTW_ESTIMATE` chooses the algorithm from a fixed rule without timing anything. With
+this build the test above gave identical energies and identical `environ.debug` files
+over six runs on 1 rank and six on 4 ranks, and the 96-atom system gave identical
+energy and total force over three runs. Rebuild after the `git checkout` to return to
+the normal binary. The effect of `FFTW_ESTIMATE` on run time was not measured, so
+this is meant for validation, not production.
+
+### Not investigated
+
+With deterministic planning the `pw_mt` test above gives -34.29501263 Ry on 1 rank and
+-34.29500093 Ry on 4 ranks (1.2e-5 Ry apart). This is presumably the same sensitivity
+of the solver's stopping point, to the parallel layout instead of the FFT plan, but
+it has not been confirmed.
