@@ -34,6 +34,7 @@ MODULE class_function_gaussian
     !
     USE environ_param, ONLY: DP, sqrtpi
     !
+    USE class_cell
     USE class_density
     USE class_function
     USE class_gradient
@@ -88,10 +89,9 @@ CONTAINS
         INTEGER, OPTIONAL, INTENT(OUT) :: ir(:)
         REAL(DP), OPTIONAL, INTENT(OUT) :: vals(:), r_vals(:, :), dist_vals(:)
         !
-        INTEGER :: i
-        LOGICAL :: physical
-        REAL(DP) :: r(3), r2, scale, length
-        REAL(DP), ALLOCATABLE :: local(:)
+        INTEGER :: ngrid(8), lo(3), cnt(3)
+        LOGICAL :: lzero
+        REAL(DP) :: step(3), scale, length
         !
         CHARACTER(LEN=80) :: routine = 'density_of_function'
         !
@@ -104,10 +104,11 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         ! If called directly and not through a functions object, initialize the register
+        ! (done by the kernel, where the function is generated)
         !
-        IF (PRESENT(zero)) THEN
-            IF (zero) density%of_r = 0.D0
-        END IF
+        lzero = .FALSE.
+        !
+        IF (PRESENT(zero)) lzero = zero
         !
         !--------------------------------------------------------------------------------
         !
@@ -141,24 +142,19 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            ALLOCATE (local(cell%nnr))
-            local = 0.D0
+            ! The function vanishes where (distance / spread)**2 > exp_tol, so it is
+            ! only generated on a box of grid points around its center (the whole
+            ! grid if it is not centered on a point), by a kernel that applies that
+            ! test to the points it visits
             !
-            DO i = 1, cell%ir_end
-                !
-                CALL cell%get_min_distance(i, dim, axis, pos, r, r2, physical)
-                ! compute minimum distance using minimum image convention
-                !
-                IF (.NOT. physical) CYCLE
-                !
-                r2 = r2 / spread**2
-                !
-                IF (r2 <= exp_tol) local(i) = EXP(-r2) ! compute Gaussian function
-                !
-            END DO
+            CALL cell%grid_parameters(ngrid, step)
             !
-            density%of_r = density%of_r + scale * local
-            DEALLOCATE (local)
+            CALL cell%grid_box(pos, spread * SQRT(exp_tol), dim, lo, cnt)
+            !
+            CALL gaussian_density_kernel(lzero, cell%ir_end, cell%nnr, ngrid, lo, cnt, &
+                                         step, cell%at, cell%bg, cell%origin, &
+                                         cell%corners, dim, axis, pos, spread, scale, &
+                                         density%of_r)
             !
         END ASSOCIATE
         !
@@ -182,10 +178,9 @@ CONTAINS
         TYPE(environ_gradient), INTENT(INOUT) :: gradient
         REAL(DP), OPTIONAL, INTENT(OUT) :: vals(:, :)
         !
-        INTEGER :: i
-        LOGICAL :: physical
-        REAL(DP) :: r(3), r2, scale, length
-        REAL(DP), ALLOCATABLE :: gradlocal(:, :)
+        INTEGER :: ngrid(8), lo(3), cnt(3)
+        LOGICAL :: lzero
+        REAL(DP) :: step(3), scale, length
         !
         CHARACTER(LEN=80) :: routine = 'gradient_of_function'
         !
@@ -201,10 +196,11 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         ! If called directly and not through a functions object, initialize the register
+        ! (done by the kernel, where the function is generated)
         !
-        IF (PRESENT(zero)) THEN
-            IF (zero) gradient%of_r = 0.D0
-        END IF
+        lzero = .FALSE.
+        !
+        IF (PRESENT(zero)) lzero = zero
         !
         !--------------------------------------------------------------------------------
         !
@@ -240,30 +236,185 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            ALLOCATE (gradlocal(3, cell%nnr))
-            gradlocal = 0.D0
+            ! See density_of_function
             !
-            DO i = 1, cell%ir_end
-                !
-                CALL cell%get_min_distance(i, dim, axis, pos, r, r2, physical)
-                ! compute minimum distance using minimum image convention
-                !
-                IF (.NOT. physical) CYCLE
-                !
-                r2 = r2 / spread**2
-                !
-                IF (r2 <= exp_tol) gradlocal(:, i) = -EXP(-r2) * r
-                ! compute gradient of Gaussian function
-                !
-            END DO
+            CALL cell%grid_parameters(ngrid, step)
             !
-            gradient%of_r = gradient%of_r + scale * gradlocal
-            DEALLOCATE (gradlocal)
+            CALL cell%grid_box(pos, spread * SQRT(exp_tol), dim, lo, cnt)
+            !
+            CALL gaussian_gradient_kernel(lzero, cell%ir_end, cell%nnr, ngrid, lo, cnt, &
+                                          step, cell%at, cell%bg, cell%origin, &
+                                          cell%corners, dim, axis, pos, spread, scale, &
+                                          gradient%of_r)
             !
         END ASSOCIATE
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE gradient_of_function
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                                      KERNELS
+    !
+    ! Plain-array kernels, offloaded with OpenACC, that generate the function on the
+    ! box of grid points returned by cell%grid_box. The position of each point is
+    ! computed from its index (cell_grid_distance), so that only the result is
+    ! exchanged with the device: it is created there when it starts from zero,
+    ! copied in when the function is added to its current values, and copied out at
+    ! the end, unless the caller already holds it on the device.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! dens = dens + scale * exp(-(dist / spread)**2) on the first n points
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE gaussian_density_kernel(lzero, n, nnr, ngrid, lo, cnt, step, at, bg, &
+                                       origin, corners, dim, axis, pos, spread, scale, &
+                                       dens)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: lzero ! start from zero instead of the current values
+        INTEGER, INTENT(IN) :: n, nnr, ngrid(8), lo(3), cnt(3), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3), spread, scale
+        !
+        REAL(DP), INTENT(INOUT) :: dens(nnr)
+        !
+        INTEGER :: i, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lzero) THEN
+            !
+            !$acc enter data create(dens)
+            !
+            !$acc parallel loop present(dens)
+            DO i = 1, nnr
+                dens(i) = 0.D0
+            END DO
+            !
+        ELSE
+            !$acc enter data copyin(dens)
+        END IF
+        !
+        !$acc parallel loop collapse(3) present(dens) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > n) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, &
+                                            dim, axis, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    r2 = r2 / spread**2
+                    !
+                    IF (r2 > exp_tol) CYCLE
+                    !
+                    dens(i) = dens(i) + scale * EXP(-r2) ! compute Gaussian function
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !$acc exit data copyout(dens)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE gaussian_density_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! grad = grad - scale * exp(-(dist / spread)**2) * r on the first n points
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE gaussian_gradient_kernel(lzero, n, nnr, ngrid, lo, cnt, step, at, bg, &
+                                       origin, corners, dim, axis, pos, spread, scale, &
+                                       grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: lzero ! start from zero instead of the current values
+        INTEGER, INTENT(IN) :: n, nnr, ngrid(8), lo(3), cnt(3), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3), spread, scale
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, nnr)
+        !
+        INTEGER :: i, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, fact
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lzero) THEN
+            !
+            !$acc enter data create(grad)
+            !
+            !$acc parallel loop present(grad)
+            DO i = 1, nnr
+                grad(1, i) = 0.D0
+                grad(2, i) = 0.D0
+                grad(3, i) = 0.D0
+            END DO
+            !
+        ELSE
+            !$acc enter data copyin(grad)
+        END IF
+        !
+        !$acc parallel loop collapse(3) present(grad) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, fact)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > n) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, &
+                                            dim, axis, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    r2 = r2 / spread**2
+                    !
+                    IF (r2 > exp_tol) CYCLE
+                    !
+                    fact = -EXP(-r2)
+                    grad(1, i) = grad(1, i) + scale * (fact * r(1))
+                    grad(2, i) = grad(2, i) + scale * (fact * r(2))
+                    grad(3, i) = grad(3, i) + scale * (fact * r(3))
+                    ! compute gradient of Gaussian function
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !$acc exit data copyout(grad)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE gaussian_gradient_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------
