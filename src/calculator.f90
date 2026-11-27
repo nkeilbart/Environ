@@ -382,6 +382,7 @@ CONTAINS
         TYPE(environ_gradient) :: partial
         !
         REAL(DP), DIMENSION(3, nat) :: freference, felectrostatic
+        REAL(DP) :: fboundary(3)
         !
         TYPE(environ_main), POINTER :: main
         TYPE(environ_setup), POINTER :: setup
@@ -462,17 +463,21 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Multiply by derivative of the boundary w.r.t ionic positions
                 !
+                ! (de_dboundary is placed on the device for the loop over the ions, for
+                ! the boundaries that integrate there)
+                !
+                CALL de_dboundary%device_enter(.TRUE.)
+                !
                 DO i = 1, nat
                     !
-                    CALL main%solvent%dboundary_dions(i, partial)
+                    CALL main%solvent%force_of_dboundary_dions(i, de_dboundary, partial, &
+                                                      fboundary)
                     !
-                    IF (main%solvent%field_aware) &
-                        CALL main%solvent%fa_dboundary_dions(i, partial)
-                    !
-                    force_environ(:, i) = force_environ(:, i) - &
-                                          partial%scalar_product_density(de_dboundary)
+                    force_environ(:, i) = force_environ(:, i) - fboundary
                     !
                 END DO
+                !
+                CALL de_dboundary%device_delete()
                 !
             END IF
             !
@@ -492,17 +497,23 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Multiply by derivative of the boundary w.r.t ionic positions
                 !
+                ! (de_dboundary is placed on the device for the loop over the ions, for
+                ! the boundaries that integrate there)
+                !
+                CALL de_dboundary%device_enter(.TRUE.)
+                !
                 DO i = 1, nat
                     !
-                    CALL main%electrolyte%boundary%dboundary_dions(i, partial)
+                    CALL main%electrolyte%boundary%force_of_dboundary_dions(i, &
+                                                                            de_dboundary, &
+                                                                            partial, &
+                                                                            fboundary)
                     !
-                    IF (main%electrolyte%boundary%field_aware) &
-                        CALL main%electrolyte%boundary%fa_dboundary_dions(i, partial)
-                    !
-                    force_environ(:, i) = force_environ(:, i) - &
-                                          partial%scalar_product_density(de_dboundary)
+                    force_environ(:, i) = force_environ(:, i) - fboundary
                     !
                 END DO
+                !
+                CALL de_dboundary%device_delete()
                 !
             END IF
             !

@@ -100,6 +100,7 @@ MODULE class_boundary_ionic
         PROCEDURE :: dboundary_dions => calc_dboundary_dions
         !
         PROCEDURE :: fa_dboundary_dions => calc_field_aware_dboundary_dions
+        PROCEDURE :: force_of_dboundary_dions => calc_force_of_dboundary_dions
         PROCEDURE :: ion_field_partial => calc_ion_field_partial
         !
         PROCEDURE, PRIVATE :: set_soft_spheres
@@ -790,6 +791,70 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dboundary_dions
+    !------------------------------------------------------------------------------------
+    !>
+    !! Contribution to the force on ion index of an energy term with functional
+    !! derivative de_dboundary with respect to the boundary (see class_boundary).
+    !!
+    !! For soft spheres that are error functions centered on the ions, and without
+    !! field-aware scaling, the integral is accumulated where the derivative of the
+    !! boundary is computed, on the box of grid points of the sphere of the ion, and
+    !! partial is not used.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_of_dboundary_dions(this, index, de_dboundary, partial, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary_ionic), INTENT(INOUT) :: this
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_density), INTENT(IN) :: de_dboundary
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: partial
+        REAL(DP), INTENT(OUT) :: force(3)
+        !
+        LOGICAL :: done
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_force_of_dboundary_dions'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. ASSOCIATED(de_dboundary%cell, this%scaled%cell)) &
+            CALL io%error(routine, "Inconsistent domains", 1)
+        !
+        done = .FALSE.
+        !
+        IF (.NOT. this%field_aware) THEN
+            !
+            SELECT TYPE (spheres => this%soft_spheres%array)
+                !
+            TYPE IS (environ_function_erfc)
+                !
+                IF (ALL(spheres%dim == 0)) THEN
+                    !
+                    CALL erfc_gradient_times_others_integral(spheres, index, &
+                                                             de_dboundary%cell, &
+                                                             de_dboundary%of_r, force)
+                    !
+                    done = .TRUE.
+                END IF
+                !
+            END SELECT
+            !
+        END IF
+        !
+        IF (.NOT. done) THEN
+            !
+            CALL this%dboundary_dions(index, partial)
+            !
+            IF (this%field_aware) CALL this%fa_dboundary_dions(index, partial)
+            !
+            force = partial%scalar_product_density(de_dboundary)
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_force_of_dboundary_dions
     !------------------------------------------------------------------------------------
     !>
     !! Computes the functional derivative of the boundary w.r.t the ionic positions

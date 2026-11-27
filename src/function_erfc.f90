@@ -53,7 +53,8 @@ MODULE class_function_erfc
     !>
     !!
     !------------------------------------------------------------------------------------
-    PUBLIC :: erfc_gradient_times_others, erfc_product_supported, erfc_product_boundary
+    PUBLIC :: erfc_gradient_times_others, erfc_gradient_times_others_integral
+    PUBLIC :: erfc_product_supported, erfc_product_boundary
     !
     !------------------------------------------------------------------------------------
     !>
@@ -1378,14 +1379,108 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: partial(3, cell%nnr)
         !
-        INTEGER :: k, n, nnb, ngrid(8)
+        INTEGER :: n, nnb, ngrid(8)
         REAL(DP) :: step(3), gscale
         !
         INTEGER, ALLOCATABLE :: lo(:, :), cnt(:, :), nb(:)
         REAL(DP), ALLOCATABLE :: pos(:, :), width(:), spread(:), cutoff(:)
         REAL(DP), ALLOCATABLE :: vzero(:), dscale(:)
         !
-        CHARACTER(LEN=80) :: routine = 'erfc_gradient_times_others'
+        !--------------------------------------------------------------------------------
+        !
+        CALL erfc_others_parameters(funcs, index, cell, n, nnb, nb, lo, cnt, pos, width, &
+                                    spread, cutoff, vzero, dscale, gscale)
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_gradient_times_others_kernel(cell%nnr, cell%ir_end, ngrid, step, &
+                                               cell%at, cell%bg, cell%origin, &
+                                               cell%corners, lo(:, index), &
+                                               cnt(:, index), index, gscale, n, nnb, &
+                                               nb, pos, width, spread, cutoff, vzero, &
+                                               dscale, partial)
+        !
+        DEALLOCATE (lo, cnt, nb, pos, width, spread, cutoff, vzero, dscale)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_times_others
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates the integral over the cell of the function of
+    !! erfc_gradient_times_others times a scalar field,
+    !!
+    !!     integral(:) = \int \grad f_index * \prod_{k /= index} f_k * field
+    !!
+    !! without building the function on the grid: the three sums are accumulated
+    !! where it is computed, on the box of grid points of f_index.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_gradient_times_others_integral(funcs, index, cell, field, integral)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(environ_function_erfc), INTENT(IN) :: funcs(:)
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_cell), INTENT(IN) :: cell
+        REAL(DP), INTENT(IN) :: field(cell%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: integral(3)
+        !
+        INTEGER :: n, nnb, ngrid(8)
+        REAL(DP) :: step(3), gscale
+        !
+        INTEGER, ALLOCATABLE :: lo(:, :), cnt(:, :), nb(:)
+        REAL(DP), ALLOCATABLE :: pos(:, :), width(:), spread(:), cutoff(:)
+        REAL(DP), ALLOCATABLE :: vzero(:), dscale(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL erfc_others_parameters(funcs, index, cell, n, nnb, nb, lo, cnt, pos, width, &
+                                    spread, cutoff, vzero, dscale, gscale)
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        CALL erfc_gradient_times_others_sum(cell%nnr, cell%ir_end, ngrid, step, cell%at, &
+                                            cell%bg, cell%origin, cell%corners, &
+                                            lo(:, index), cnt(:, index), index, gscale, &
+                                            n, nnb, nb, pos, width, spread, cutoff, &
+                                            vzero, dscale, field, integral)
+        !
+        CALL env_mp_sum(integral, cell%dfft%comm)
+        !
+        integral = integral * cell%domega
+        !
+        DEALLOCATE (lo, cnt, nb, pos, width, spread, cutoff, vzero, dscale)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_times_others_integral
+    !------------------------------------------------------------------------------------
+    !>
+    !! Parameters of the functions for erfc_gradient_times_others and its integral:
+    !! boxes, constant values and scaling factors, and the list nb(1:nnb) of the
+    !! functions that have to be evaluated in the box of function index
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_others_parameters(funcs, index, cell, n, nnb, nb, lo, cnt, pos, &
+                                      width, spread, cutoff, vzero, dscale, gscale)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(environ_function_erfc), INTENT(IN) :: funcs(:)
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_cell), INTENT(IN) :: cell
+        !
+        INTEGER, INTENT(OUT) :: n, nnb
+        INTEGER, ALLOCATABLE, INTENT(OUT) :: nb(:), lo(:, :), cnt(:, :)
+        REAL(DP), ALLOCATABLE, INTENT(OUT) :: pos(:, :), width(:), spread(:), cutoff(:)
+        REAL(DP), ALLOCATABLE, INTENT(OUT) :: vzero(:), dscale(:)
+        REAL(DP), INTENT(OUT) :: gscale
+        !
+        INTEGER :: k
+        !
+        CHARACTER(LEN=80) :: routine = 'erfc_others_parameters'
         !
         !--------------------------------------------------------------------------------
         !
@@ -1447,19 +1542,8 @@ CONTAINS
             nb(nnb) = k
         END DO
         !
-        CALL cell%grid_parameters(ngrid, step)
-        !
-        CALL erfc_gradient_times_others_kernel(cell%nnr, cell%ir_end, ngrid, step, &
-                                               cell%at, cell%bg, cell%origin, &
-                                               cell%corners, lo(:, index), &
-                                               cnt(:, index), index, gscale, n, nnb, &
-                                               nb, pos, width, spread, cutoff, vzero, &
-                                               dscale, partial)
-        !
-        DEALLOCATE (lo, cnt, nb, pos, width, spread, cutoff, vzero, dscale)
-        !
         !--------------------------------------------------------------------------------
-    END SUBROUTINE erfc_gradient_times_others
+    END SUBROUTINE erfc_others_parameters
     !------------------------------------------------------------------------------------
     !>
     !! partial = gradient of function number indx, times the values of the functions
@@ -1574,6 +1658,121 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_gradient_times_others_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Same loop as erfc_gradient_times_others_kernel, but the values are multiplied
+    !! by field and summed over the points owned by this process instead of stored
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_gradient_times_others_sum(nnr, ir_end, ngrid, step, at, bg, &
+                                                 origin, corners, lo, cnt, indx, &
+                                                 gscale, n, nnb, nb, pos, width, &
+                                                 spread, cutoff, vzero, dscale, field, &
+                                                 total)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3), indx, n, nnb, nb(n)
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: gscale
+        REAL(DP), INTENT(IN) :: pos(3, n), width(n), spread(n), cutoff(n)
+        REAL(DP), INTENT(IN) :: vzero(n), dscale(n)
+        !
+        REAL(DP), INTENT(IN) :: field(nnr)
+        !
+        REAL(DP), INTENT(OUT) :: total(3)
+        !
+        INTEGER :: i, k, m, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), rk(3), r2, dist, arg, fact, val, sk, p1, p2, p3
+        REAL(DP) :: t1, t2, t3
+        !
+        !--------------------------------------------------------------------------------
+        !
+        t1 = 0.D0
+        t2 = 0.D0
+        t3 = 0.D0
+        !
+        !$acc parallel loop collapse(3) copyin(field) reduction(+:t1, t2, t3) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners) &
+        !$acc & copyin(nb, pos, width, spread, cutoff, vzero, dscale) &
+        !$acc & private(i, k, m, r, rk, r2, physical, dist, arg, fact, val, sk) &
+        !$acc & private(p1, p2, p3)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > ir_end) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, 0, &
+                                            1, pos(:, indx), r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff(indx) .OR. dist <= func_tol) CYCLE
+                    !
+                    !--------------------------------------------------------------------
+                    ! Gradient of the error function
+                    !
+                    arg = (dist - width(indx)) / spread(indx)
+                    fact = -EXP(-arg**2)
+                    p1 = fact * r(1) / dist * gscale
+                    p2 = fact * r(2) / dist * gscale
+                    p3 = fact * r(3) / dist * gscale
+                    !
+                    !--------------------------------------------------------------------
+                    ! Times the other functions; they keep their constant value beyond
+                    ! their cutoff and on the points that are not generated (i > ir_end)
+                    !
+                    !$acc loop seq
+                    DO m = 1, nnb
+                        k = nb(m)
+                        sk = vzero(k)
+                        !
+                        IF (i <= ir_end) THEN
+                            !
+                            CALL cell_grid_distance(i, ngrid, step, at, bg, origin, &
+                                                    corners, 0, 1, pos(:, k), rk, r2, &
+                                                    physical)
+                            !
+                            dist = SQRT(r2)
+                            !
+                            IF (dist <= cutoff(k)) THEN
+                                arg = (dist - width(k)) / spread(k)
+                                val = environ_erfc(arg)
+                                sk = sk + dscale(k) * val
+                            END IF
+                            !
+                        END IF
+                        !
+                        p1 = p1 * sk
+                        p2 = p2 * sk
+                        p3 = p3 * sk
+                    END DO
+                    !
+                    t1 = t1 + p1 * field(i)
+                    t2 = t2 + p2 * field(i)
+                    t3 = t3 + p3 * field(i)
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        total(1) = t1
+        total(2) = t2
+        total(3) = t3
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_gradient_times_others_sum
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
