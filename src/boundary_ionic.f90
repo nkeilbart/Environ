@@ -351,6 +351,8 @@ CONTAINS
         CLASS(environ_boundary_ionic), TARGET, INTENT(INOUT) :: this
         !
         INTEGER :: i, j, count
+        LOGICAL :: lproduct
+        CHARACTER(LEN=80) :: method
         !
         TYPE(environ_density), ALLOCATABLE :: local(:)
         TYPE(environ_gradient), ALLOCATABLE :: gradloc(:)
@@ -380,7 +382,26 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Generate boundary derivatives, if needed
             !
-            IF (nh) THEN
+            ! With the 'lowmem' method and soft spheres that are plain error functions,
+            ! the boundary and its derivatives are accumulated sphere by sphere on the
+            ! boxes of grid points that the spheres reach (erfc_product_boundary),
+            ! without a hessian on the host. Solvent-aware boundaries need that
+            ! hessian and use the original procedure.
+            !
+            lproduct = .FALSE.
+            !
+            IF (this%derivatives_method == 'lowmem' .AND. .NOT. this%solvent_aware) THEN
+                !
+                SELECT TYPE (spheres => this%soft_spheres%array)
+                    !
+                TYPE IS (environ_function_erfc)
+                    lproduct = erfc_product_supported(spheres)
+                    !
+                END SELECT
+                !
+            END IF
+            !
+            IF (nh .AND. .NOT. lproduct) THEN
                 !
                 IF (this%solvent_aware) THEN
                     hess => this%hessian
@@ -393,7 +414,46 @@ CONTAINS
                 !
             END IF
             !
-            SELECT CASE (this%derivatives_method)
+            method = this%derivatives_method
+            !
+            IF (lproduct) method = 'product'
+            !
+            SELECT CASE (method)
+                !
+            CASE ('product')
+                !
+                SELECT TYPE (spheres => this%soft_spheres%array)
+                    !
+                TYPE IS (environ_function_erfc)
+                    !
+                    IF (nh .AND. nl) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, lapl%of_r, dsurf%of_r)
+                        !
+                    ELSE IF (nh) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, dsurf=dsurf%of_r)
+                        !
+                    ELSE IF (nl) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, lapl%of_r)
+                        !
+                    ELSE IF (ng) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r)
+                        !
+                    ELSE
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r)
+                        !
+                    END IF
+                    !
+                END SELECT
+                !
                 !
             CASE ('fft')
                 !
@@ -627,7 +687,7 @@ CONTAINS
                     !
                     IF (this%solvent_aware) THEN
                         hess%of_r = -hess%of_r
-                    ELSE
+                    ELSE IF (.NOT. lproduct) THEN
                         !
                         CALL hess%destroy()
                         !

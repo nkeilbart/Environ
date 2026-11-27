@@ -53,7 +53,7 @@ MODULE class_function_erfc
     !>
     !!
     !------------------------------------------------------------------------------------
-    PUBLIC :: erfc_gradient_times_others
+    PUBLIC :: erfc_gradient_times_others, erfc_product_supported, erfc_product_boundary
     !
     !------------------------------------------------------------------------------------
     !>
@@ -1574,6 +1574,622 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_gradient_times_others_kernel
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                              PRODUCT OF ERROR FUNCTIONS
+    !
+    ! The soft-sphere boundary is a product of error functions centered on the ions.
+    ! Its value and its derivatives are accumulated function by function, as in the
+    ! 'lowmem' algorithm of the ionic boundary, but each function only acts on the
+    ! box of grid points where it differs from one, where it is evaluated on the fly
+    ! instead of being generated over the whole grid and stored. With OpenACC the
+    ! accumulated fields stay on the device from the first function to the last.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! True if erfc_product_boundary can be used for these functions: all of them
+    !! centered on a point and equal to exactly one away from it
+    !!
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION erfc_product_supported(funcs)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(environ_function_erfc), INTENT(IN) :: funcs(:)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        erfc_product_supported = .TRUE.
+        !
+        DO k = 1, SIZE(funcs)
+            !
+            IF (funcs(k)%dim /= 0 .OR. funcs(k)%f_type /= 4 .OR. &
+                funcs(k)%volume /= 1.D0 .OR. funcs(k)%axis < 1 .OR. &
+                funcs(k)%axis > 3) erfc_product_supported = .FALSE.
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION erfc_product_supported
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates the product of the functions and, if the corresponding arguments
+    !! are present, its gradient, its laplacian and its surface derivative (without
+    !! prefactor; this needs the hessian of the product, which is only held in a
+    !! work array, on the device with OpenACC). The laplacian is the trace of that
+    !! hessian when the surface derivative is requested, as in the ionic boundary.
+    !!
+    !! The terms are added in the order of the functions, with the same expressions
+    !! as calc_gradient_of_boundary_lowmem, calc_laplacian_of_boundary_lowmem and
+    !! calc_dsurface_of_boundary_lowmem. The points that a function does not reach
+    !! are skipped: there it is one and its derivatives vanish, so it would multiply
+    !! the product by one and add zeros.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_boundary(funcs, cell, tol, scal, grad, lapl, dsurf)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(environ_function_erfc), INTENT(IN) :: funcs(:)
+        TYPE(environ_cell), INTENT(IN) :: cell
+        REAL(DP), INTENT(IN) :: tol ! functions smaller than this are not divided by
+        !
+        REAL(DP), INTENT(INOUT) :: scal(cell%nnr)
+        REAL(DP), OPTIONAL, INTENT(INOUT) :: grad(3, cell%nnr)
+        REAL(DP), OPTIONAL, INTENT(INOUT) :: lapl(cell%nnr)
+        REAL(DP), OPTIONAL, INTENT(INOUT) :: dsurf(cell%nnr)
+        !
+        INTEGER :: k, n, nnr, ngrid(8)
+        LOGICAL :: ng, nl, nh
+        REAL(DP) :: step(3)
+        !
+        INTEGER, ALLOCATABLE :: lo(:, :), cnt(:, :)
+        REAL(DP), ALLOCATABLE :: pos(:, :), width(:), spread(:), cutoff(:)
+        REAL(DP), ALLOCATABLE :: dscale(:), gscale(:)
+        REAL(DP), ALLOCATABLE :: hess(:, :, :)
+        !
+        CHARACTER(LEN=80) :: routine = 'erfc_product_boundary'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. erfc_product_supported(funcs)) &
+            CALL io%error(routine, "Functions not supported", 1)
+        !
+        ng = PRESENT(grad)
+        nl = PRESENT(lapl)
+        nh = PRESENT(dsurf)
+        !
+        IF ((nl .OR. nh) .AND. .NOT. ng) &
+            CALL io%error(routine, "Second derivatives need the gradient", 1)
+        !
+        n = SIZE(funcs)
+        nnr = cell%nnr
+        !
+        ALLOCATE (lo(3, n), cnt(3, n))
+        ALLOCATE (pos(3, n), width(n), spread(n), cutoff(n), dscale(n), gscale(n))
+        !
+        !--------------------------------------------------------------------------------
+        ! Parameters of the functions, as set by density_of_function and by
+        ! gradient_of_function
+        !
+        DO k = 1, n
+            pos(:, k) = funcs(k)%pos
+            width(k) = funcs(k)%width
+            spread(k) = funcs(k)%spread
+            cutoff(k) = erfc_cutoff(funcs(k))
+            dscale(k) = funcs(k)%get_charge(cell) / funcs(k)%erfcvolume(cell) * 0.5D0
+            !
+            gscale(k) = funcs(k)%get_charge(cell) / funcs(k)%erfcvolume(cell) / &
+                        sqrtpi / funcs(k)%spread
+            !
+            CALL cell%grid_box(pos(:, k), cutoff(k), funcs(k)%dim, lo(:, k), cnt(:, k))
+            !
+        END DO
+        !
+        CALL cell%grid_parameters(ngrid, step)
+        !
+        !--------------------------------------------------------------------------------
+        ! Product of the functions
+        !
+        !$acc enter data create(scal)
+        !
+        CALL erfc_product_fill(nnr, 1.D0, scal)
+        !
+        DO k = 1, n
+            !
+            CALL erfc_product_value(nnr, cell%ir_end, ngrid, lo(:, k), cnt(:, k), step, &
+                                    cell%at, cell%bg, cell%origin, cell%corners, &
+                                    pos(:, k), width(k), spread(k), cutoff(k), 1.D0, &
+                                    dscale(k), gscale(k), scal)
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Gradient of the product
+        !
+        IF (ng) THEN
+            !
+            !$acc enter data create(grad)
+            !
+            CALL erfc_product_fill(3 * nnr, 0.D0, grad)
+            !
+            DO k = 1, n
+                !
+                CALL erfc_product_gradient(nnr, cell%ir_end, ngrid, lo(:, k), cnt(:, k), &
+                                           step, cell%at, cell%bg, cell%origin, &
+                                           cell%corners, pos(:, k), width(k), spread(k), &
+                                           cutoff(k), 1.D0, dscale(k), gscale(k), tol, &
+                                           scal, grad)
+                !
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Laplacian of the product, when the hessian is not needed
+        !
+        IF (nl .AND. .NOT. nh) THEN
+            !
+            !$acc enter data create(lapl)
+            !
+            CALL erfc_product_fill(nnr, 0.D0, lapl)
+            !
+            DO k = 1, n
+                !
+                CALL erfc_product_laplacian(nnr, cell%ir_end, ngrid, lo(:, k), &
+                                            cnt(:, k), step, cell%at, cell%bg, &
+                                            cell%origin, cell%corners, pos(:, k), &
+                                            width(k), spread(k), cutoff(k), 1.D0, &
+                                            dscale(k), gscale(k), tol, scal, grad, lapl)
+                !
+            END DO
+            !
+            !$acc exit data copyout(lapl)
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Hessian of the product, and from it the surface derivative and the laplacian
+        !
+        IF (nh) THEN
+            ALLOCATE (hess(3, 3, nnr))
+            !
+            !$acc enter data create(hess)
+            !
+            CALL erfc_product_fill(9 * nnr, 0.D0, hess)
+            !
+            DO k = 1, n
+                !
+                CALL erfc_product_hessian(nnr, cell%ir_end, ngrid, lo(:, k), cnt(:, k), &
+                                          step, cell%at, cell%bg, cell%origin, &
+                                          cell%corners, pos(:, k), width(k), spread(k), &
+                                          cutoff(k), 1.D0, dscale(k), gscale(k), tol, &
+                                          scal, grad, hess)
+                !
+            END DO
+            !
+            IF (nl) THEN
+                !
+                CALL erfc_product_surface(nnr, cell%ir_end, grad, hess, dsurf, lapl)
+                !
+            ELSE
+                !
+                CALL erfc_product_surface(nnr, cell%ir_end, grad, hess, dsurf)
+                !
+            END IF
+            !
+            !$acc exit data delete(hess)
+            !
+            DEALLOCATE (hess)
+        END IF
+        !
+        IF (ng) THEN
+            !$acc exit data copyout(grad)
+        END IF
+        !
+        !$acc exit data copyout(scal)
+        !
+        DEALLOCATE (lo, cnt, pos, width, spread, cutoff, dscale, gscale)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_boundary
+    !------------------------------------------------------------------------------------
+    !>
+    !! a = value on all its n elements; a must be on the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_fill(n, value, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: value
+        !
+        REAL(DP), INTENT(OUT) :: a(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop present(a)
+        DO i = 1, n
+            a(i) = value
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_fill
+    !------------------------------------------------------------------------------------
+    !>
+    !! scal = scal * function, on the box of the function
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_value(nnr, ir_end, ngrid, lo, cnt, step, at, bg, origin, &
+                                  corners, pos, width, spread, cutoff, vzero, dscale, &
+                                  gscale, scal)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3)
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3), width, spread, cutoff, vzero, dscale, gscale
+        !
+        REAL(DP), INTENT(INOUT) :: scal(nnr)
+        !
+        INTEGER :: i, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, s
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop collapse(3) present(scal) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, s)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, 0, &
+                                            1, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff .OR. i > ir_end) CYCLE
+                    !
+                    arg = (dist - width) / spread
+                    s = vzero
+                    !
+                    IF (i <= ir_end) s = s + dscale * environ_erfc(arg)
+                    !
+                    scal(i) = scal(i) * s
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_value
+    !------------------------------------------------------------------------------------
+    !>
+    !! grad = grad + gradient of the function / function * scal, on the box of the
+    !! function (calc_gradient_of_boundary_lowmem)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_gradient(nnr, ir_end, ngrid, lo, cnt, step, at, bg, &
+                                     origin, corners, pos, width, spread, cutoff, &
+                                     vzero, dscale, gscale, tol, scal, grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3)
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3), width, spread, cutoff, vzero, dscale, gscale
+        REAL(DP), INTENT(IN) :: tol
+        REAL(DP), INTENT(IN) :: scal(nnr)
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, nnr)
+        !
+        INTEGER :: i, k, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, s, fact, g(3)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop collapse(3) present(scal, grad) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, s, fact, g, k)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, 0, &
+                                            1, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff .OR. dist <= func_tol) CYCLE
+                    !
+                    arg = (dist - width) / spread
+                    s = vzero
+                    !
+                    IF (i <= ir_end) s = s + dscale * environ_erfc(arg)
+                    !
+                    IF (ABS(s) <= tol) CYCLE
+                    !
+                    fact = -EXP(-arg**2)
+                    !
+                    !$acc loop seq
+                    DO k = 1, 3
+                        g(k) = fact * r(k) / dist * gscale
+                        grad(k, i) = grad(k, i) + (g(k) / s * scal(i))
+                    END DO
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_gradient
+    !------------------------------------------------------------------------------------
+    !>
+    !! Adds to lapl the terms of the laplacian of the product that involve the
+    !! function, on its box (calc_laplacian_of_boundary_lowmem)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_laplacian(nnr, ir_end, ngrid, lo, cnt, step, at, bg, &
+                                      origin, corners, pos, width, spread, cutoff, &
+                                      vzero, dscale, gscale, tol, scal, grad, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3)
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3), width, spread, cutoff, vzero, dscale, gscale
+        REAL(DP), INTENT(IN) :: tol
+        REAL(DP), INTENT(IN) :: scal(nnr), grad(3, nnr)
+        !
+        REAL(DP), INTENT(INOUT) :: lapl(nnr)
+        !
+        INTEGER :: i, k, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, s, fact, g(3), l
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop collapse(3) present(scal, grad, lapl) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, s, fact, g, l, k)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, 0, &
+                                            1, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff .OR. dist <= func_tol) CYCLE
+                    !
+                    arg = (dist - width) / spread
+                    s = vzero
+                    !
+                    IF (i <= ir_end) s = s + dscale * environ_erfc(arg)
+                    !
+                    IF (ABS(s) <= tol) CYCLE
+                    !
+                    fact = -EXP(-arg**2)
+                    l = fact * (1.D0 / dist - arg / spread) * 2.D0 * gscale
+                    !
+                    lapl(i) = lapl(i) + (l / s * scal(i))
+                    !
+                    !$acc loop seq
+                    DO k = 1, 3
+                        g(k) = fact * r(k) / dist * gscale
+                        lapl(i) = lapl(i) - ((g(k)**2 / s**2) * scal(i))
+                        lapl(i) = lapl(i) + (grad(k, i) * g(k) / s)
+                    END DO
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_laplacian
+    !------------------------------------------------------------------------------------
+    !>
+    !! Adds to hess the terms of the hessian of the product that involve the
+    !! function, on its box (calc_dsurface_of_boundary_lowmem)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_hessian(nnr, ir_end, ngrid, lo, cnt, step, at, bg, &
+                                    origin, corners, pos, width, spread, cutoff, vzero, &
+                                    dscale, gscale, tol, scal, grad, hess)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3)
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3), width, spread, cutoff, vzero, dscale, gscale
+        REAL(DP), INTENT(IN) :: tol
+        REAL(DP), INTENT(IN) :: scal(nnr), grad(3, nnr)
+        !
+        REAL(DP), INTENT(INOUT) :: hess(3, 3, nnr)
+        !
+        INTEGER :: i, j, k, m1, m2, m3
+        LOGICAL :: physical
+        REAL(DP) :: r(3), r2, dist, arg, s, fact, tmp, g(3), h
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop collapse(3) present(scal, grad, hess) &
+        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
+        !$acc & private(i, r, r2, physical, dist, arg, s, fact, tmp, g, h, j, k)
+        DO m3 = 0, cnt(3) - 1
+            !
+            DO m2 = 0, cnt(2) - 1
+                !
+                DO m1 = 0, cnt(1) - 1
+                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                    !
+                    IF (i < 1 .OR. i > nnr) CYCLE
+                    !
+                    CALL cell_grid_distance(i, ngrid, step, at, bg, origin, corners, 0, &
+                                            1, pos, r, r2, physical)
+                    ! compute minimum distance using minimum image convention
+                    !
+                    IF (.NOT. physical) CYCLE
+                    !
+                    dist = SQRT(r2)
+                    !
+                    IF (dist > cutoff .OR. dist <= func_tol) CYCLE
+                    !
+                    arg = (dist - width) / spread
+                    s = vzero
+                    !
+                    IF (i <= ir_end) s = s + dscale * environ_erfc(arg)
+                    !
+                    IF (ABS(s) <= tol) CYCLE
+                    !
+                    fact = -EXP(-arg**2)
+                    !
+                    !$acc loop seq
+                    DO k = 1, 3
+                        g(k) = fact * r(k) / dist * gscale
+                    END DO
+                    !
+                    !$acc loop seq
+                    DO j = 1, 3
+                        !
+                        !$acc loop seq
+                        DO k = 1, 3
+                            tmp = -r(j) * r(k) * (1.D0 / dist + 2.D0 * arg / spread)
+                            !
+                            IF (j == k) tmp = tmp + dist
+                            !
+                            h = fact * tmp / dist**2 * gscale
+                            !
+                            hess(j, k, i) = hess(j, k, i) + (h / s * scal(i))
+                            !
+                            hess(j, k, i) = hess(j, k, i) - &
+                                            ((g(j) * g(k) / s**2) * scal(i))
+                            !
+                            hess(j, k, i) = hess(j, k, i) + (grad(j, i) * g(k) / s)
+                        END DO
+                        !
+                    END DO
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_hessian
+    !------------------------------------------------------------------------------------
+    !>
+    !! Surface derivative (as calc_dsurface_no_pre) on the first n points and, if
+    !! present, laplacian as the trace of the hessian; grad and hess must be on the
+    !! device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE erfc_product_surface(nnr, n, grad, hess, dsurf, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, n
+        REAL(DP), INTENT(IN) :: grad(3, nnr), hess(3, 3, nnr)
+        !
+        REAL(DP), INTENT(INOUT) :: dsurf(nnr)
+        REAL(DP), OPTIONAL, INTENT(OUT) :: lapl(nnr)
+        !
+        REAL(DP), PARAMETER :: toldsurface = 1.D-50
+        !
+        INTEGER :: i, j, k
+        REAL(DP) :: gmod, d
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (PRESENT(lapl)) THEN
+            !
+            !$acc parallel loop present(hess) copyout(lapl)
+            DO i = 1, nnr
+                lapl(i) = hess(1, 1, i) + hess(2, 2, i) + hess(3, 3, i)
+            END DO
+            !
+        END IF
+        !
+        !$acc parallel loop present(grad, hess) copy(dsurf) private(gmod, d, j, k)
+        DO i = 1, n
+            d = 0.D0
+            gmod = grad(1, i)**2 + grad(2, i)**2 + grad(3, i)**2
+            !
+            IF (gmod >= toldsurface) THEN
+                !
+                !$acc loop seq
+                DO j = 1, 3
+                    !
+                    !$acc loop seq
+                    DO k = 1, 3
+                        !
+                        IF (j == k) CYCLE
+                        !
+                        d = d + grad(j, i) * grad(k, i) * hess(j, k, i) - &
+                            grad(j, i) * grad(j, i) * hess(k, k, i)
+                        !
+                    END DO
+                    !
+                END DO
+                !
+                d = d / gmod / SQRT(gmod)
+            END IF
+            !
+            dsurf(i) = d
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE erfc_product_surface
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
