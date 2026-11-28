@@ -75,6 +75,17 @@ Reading of the table:
   forms of the same expression. Building with `-ffp-contract=off` is the way to
   separate that from a real change when comparing two versions on the CPU.
 
+### Electrostatic force on the smeared ions
+
+`force_fft` sums over the G-vectors of each ion in the kernel `calc_force_fft`. On the
+host the terms are added in the original order and the result is identical to the
+original loop. On the device the sum is a reduction, so the order differs: over the 55
+calls of the test suite the largest difference is 4.4e-14 of the largest force
+component. To get the original order on the device as well, remove the
+`!$acc parallel loop` directive in front of the loop over the G-vectors in
+`calc_force_fft` (`src/core_fft.f90`); the loop then runs on the host and needs
+`!$acc update host(auxg)` in front of it.
+
 ### What was compared with what
 
 Two kinds of check were made during the work, and they should not be confused:

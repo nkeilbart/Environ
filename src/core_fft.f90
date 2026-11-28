@@ -1524,6 +1524,116 @@ CONTAINS
     END SUBROUTINE calc_poisson_fft
     !------------------------------------------------------------------------------------
     !>
+    !! Sums, for every Gaussian-smeared ion, the reciprocal-space terms of the force
+    !! that the density rho exerts on it. The result lacks the common prefactor
+    !! (2 pi e2 and the symmetry factor) and the sum over the processes.
+    !!
+    !! The transform of rho and the sum over the G-vectors of each ion run on the
+    !! device; the terms of one ion are added in the order of the G-vectors when the
+    !! loop runs on the host, as before.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_fft(dfft, g, gg, correction, gstart, rho, nat, z, d, r, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: correction(dfft%ngm)
+        INTEGER, INTENT(IN) :: gstart ! index of the first G-vector with G /= 0
+        REAL(DP), INTENT(IN) :: rho(dfft%nnr)
+        INTEGER, INTENT(IN) :: nat
+        REAL(DP), INTENT(IN) :: z(nat) ! ionic charges
+        REAL(DP), INTENT(IN) :: d(nat) ! gaussian spreads of the smeared ions
+        REAL(DP), INTENT(IN) :: r(3, nat) ! positions of the ions
+        !
+        REAL(DP), INTENT(OUT) :: force(3, nat)
+        !
+        INTEGER :: i, j, n, nnr, ngm
+        !
+        REAL(DP) :: fpibg2 ! 4pi / G^2
+        REAL(DP) :: t_arg ! G . R
+        REAL(DP) :: e_arg ! -D^2 * G^2 / 4
+        REAL(DP) :: euler_term ! sin(G . R) * Re(rho(G)) + cos(G . R) * Im(rho(G))
+        REAL(DP) :: gauss_term ! 4pi / G^2 * exp(-D^2 * G^2 / 4)
+        REAL(DP) :: main_term ! gauss_term + any active PBC correction
+        REAL(DP) :: r1, r2, r3, d2, f1, f2, f3
+        !
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(ngm))
+        !
+        !$acc data copyin(g, gg, correction) create(auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring rho to G space
+        !
+        !$acc parallel loop copyin(rho)
+        DO n = 1, nnr
+            auxr(n) = CMPLX(rho(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_fwfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop present(dfft, dfft%nl)
+        DO n = 1, ngm
+            auxg(n) = auxr(dfft%nl(n))
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Compute force
+        !
+        DO i = 1, nat
+            r1 = r(1, i)
+            r2 = r(2, i)
+            r3 = r(3, i)
+            d2 = d(i)**2
+            f1 = 0.D0
+            f2 = 0.D0
+            f3 = 0.D0
+            !
+            !$acc parallel loop reduction(+:f1, f2, f3) &
+            !$acc private(fpibg2, t_arg, euler_term, e_arg, gauss_term, main_term)
+            DO j = gstart, ngm
+                fpibg2 = fpi / (gg(j) * tpi2)
+                !
+                t_arg = tpi * (g(1, j) * r1 + g(2, j) * r2 + g(3, j) * r3)
+                !
+                euler_term = SIN(t_arg) * DBLE(auxg(j)) + &
+                             COS(t_arg) * AIMAG(auxg(j))
+                !
+                e_arg = -0.25D0 * d2 * gg(j) * tpi2
+                gauss_term = fpibg2 * EXP(e_arg)
+                !
+                main_term = gauss_term + correction(j)
+                !
+                f1 = f1 + g(1, j) * euler_term * main_term
+                f2 = f2 + g(2, j) * euler_term * main_term
+                f3 = f3 + g(3, j) * euler_term * main_term
+            END DO
+            !
+            force(1, i) = f1 * z(i)
+            force(2, i) = f2 * z(i)
+            force(3, i) = f3 * z(i)
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_force_fft
+    !------------------------------------------------------------------------------------
+    !>
     !! Calculates the gradient of the solution of the Poisson equation
     !! \nabla^2 v(r) = - 4 \pi \rho(r) in reciprocal space
     !!
@@ -1946,19 +2056,13 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: force(3, nat)
         !
-        INTEGER :: i, j
+        INTEGER :: i
         !
         REAL(DP) :: fact ! symmetry factor
-        REAL(DP) :: fpibg2 ! 4pi / G^2
-        REAL(DP) :: t_arg ! G . R
-        REAL(DP) :: e_arg ! -D^2 * G^2 / 4
-        REAL(DP) :: euler_term ! sin(G . R) * Re(rho(G)) + cos(G . R) * Im(rho(G))
-        REAL(DP) :: gauss_term ! Z * 4pi / G^2 * exp(-D^2 * G^2 / 4)
-        REAL(DP) :: main_term ! gauss_term + any active PBC correction
         !
-        REAL(DP) :: R(3) ! position vector
-        !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
+        REAL(DP), ALLOCATABLE :: z(:) ! ionic charges
+        REAL(DP), ALLOCATABLE :: d(:) ! gaussian spreads of the smeared ions
+        REAL(DP), ALLOCATABLE :: r(:, :) ! positions of the ions
         !
         CHARACTER(LEN=80) :: routine = 'force_fft'
         !
@@ -1968,73 +2072,31 @@ CONTAINS
             CALL io%error(routine, &
                           'Mismatch in numbers of atoms passed in input and stored', 1)
         !
-        !--------------------------------------------------------------------------------
+        ALLOCATE (z(nat), d(nat), r(3, nat))
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   ngm => this%cell%dfft%ngm, &
-                   G => this%cell%g, &
-                   G2 => this%cell%gg)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring rho to G space
-            !
-            ALLOCATE (auxr(dfft%nnr))
-            !
-            auxr = CMPLX(rho%of_r, KIND=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            ALLOCATE (auxg(ngm))
-            auxg = auxr(dfft%nl) ! aux now contains n(G)
-            DEALLOCATE (auxr)
-            !
-            !----------------------------------------------------------------------------
-            ! Set symmetry factor
-            !
-            IF (dfft%lgamma) THEN
-                fact = 2.D0
-            ELSE
-                fact = 1.D0
-            END IF
-            !
-            !----------------------------------------------------------------------------
-            ! Compute force
-            !
-            force = 0.D0
-            !
-            DO i = 1, nat
-                !
-                ASSOCIATE (Z => ions%array(i)%volume, & ! ionic charge
-                           D => ions%array(i)%spread, & ! gaussian spread of smeared ion
-                           R => ions%array(i)%pos - this%cell%origin) ! ion position
-                    !
-                    DO j = this%cell%gstart, ngm
-                        fpibg2 = fpi / (G2(j) * tpi2)
-                        !
-                        t_arg = tpi * SUM(G(:, j) * R)
-                        !
-                        euler_term = SIN(t_arg) * DBLE(auxg(j)) + &
-                                     COS(t_arg) * AIMAG(auxg(j))
-                        !
-                        e_arg = -0.25D0 * D**2 * G2(j) * tpi2
-                        gauss_term = fpibg2 * EXP(e_arg)
-                        !
-                        main_term = gauss_term + this%correction(j)
-                        !
-                        force(:, i) = force(:, i) + G(:, j) * euler_term * main_term
-                    END DO
-                    !
-                    force(:, i) = force(:, i) * Z
-                    !
-                END ASSOCIATE
-                !
-            END DO
-            !
-            force = force * tpi * e2 * fact
-            !
-            CALL env_mp_sum(force, rho%cell%dfft%comm)
-            !
-        END ASSOCIATE
+        DO i = 1, nat
+            z(i) = ions%array(i)%volume
+            d(i) = ions%array(i)%spread
+            r(:, i) = ions%array(i)%pos - this%cell%origin
+        END DO
+        !
+        CALL calc_force_fft(this%cell%dfft, this%cell%g, this%cell%gg, this%correction, &
+                            this%cell%gstart, rho%of_r, nat, z, d, r, force)
+        !
+        DEALLOCATE (z, d, r)
+        !
+        !--------------------------------------------------------------------------------
+        ! Set symmetry factor
+        !
+        IF (this%cell%dfft%lgamma) THEN
+            fact = 2.D0
+        ELSE
+            fact = 1.D0
+        END IF
+        !
+        force = force * tpi * e2 * fact
+        !
+        CALL env_mp_sum(force, rho%cell%dfft%comm)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE force_fft
