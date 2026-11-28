@@ -227,6 +227,61 @@ kinds of boundary): within 1e-15 relative with gfortran and 2e-15 with nvfortran
 loops evaluate the same expressions point by point, which lets the compiler combine
 operations that were in separate array statements.
 
+## Field-aware boundary: what is restructured and what is not
+
+Of the four routines of the field-aware ionic boundary (`src/boundary_ionic.f90`),
+the two that run in the SCF loop work on the boxes of the soft spheres and keep no
+sphere on the grid: `calc_ion_field` (the flux of the field through each sphere) and
+`calc_dion_field_drho` (its derivative with respect to the density). Against the
+original routines, in the same run, on the field-aware test: ion field within 6e-15
+relative with gfortran and 5e-15 with nvfortran, its density derivative within 9e-16
+and 4e-16 on every grid point.
+
+The two routines of the forces, `calc_ion_field_partial` and
+`calc_field_aware_dboundary_dions`, are **left as they were, on purpose**. They still
+generate every sphere over the whole grid and keep one array per ion; on the
+field-aware test (3 atoms, 144^3 grid) they take about 2.1 s of a 4.8 s run on the
+GPU build.
+
+The reason is that the forces they produce do not agree with the energy. Finite
+differences on the molecule of `tests/pw_field-aware` (`pw.in` with `fa-ss.in`), SCF
+converged to 1e-10, GPU build, atom 1 displaced by +-0.01 bohr:
+
+| | Direction | Finite difference | Reported force | Difference |
+|---|---|---|---|---|
+| `field_aware = .TRUE.` | x | 0.003210 | 0.002740 | 15% |
+| | y | -0.017318 | -0.014863 | 14% |
+| `field_aware = .FALSE.` | x | 0.003215 | 0.003265 | 1.5% |
+| | y | -0.017336 | -0.017450 | 0.7% |
+
+(forces in Ry/bohr). The same molecule without the field-aware scaling agrees to about
+one percent, which is what this kind of check gives here, so the disagreement is
+specific to the field-aware forces. The finite-difference forces are almost the same
+with and without the scaling: in this test it hardly changes the energy, yet it
+changes the reported force.
+
+Two statements of `calc_field_aware_dboundary_dions` are the likely place, though no
+corrected expression has been derived or tested:
+
+- `aux%of_r = aux%of_r + local(j)%of_r` adds the other spheres to the derivative of
+  one sphere with respect to its width, where `calc_dboundary_dions` multiplies the
+  gradient of one sphere by the others;
+- `partial%of_r = partial%of_r * auxg%of_r` multiplies the derivative of the boundary
+  with respect to the ion by the field-aware term, where a chain rule would add the
+  two. When the scaling of every ion is inactive (field below `field_min` or above
+  `field_max`) that term is zero and the contribution of the boundary to the force
+  vanishes.
+
+Nothing was changed in these routines: the behaviour is the one of the original code.
+To repeat the check, run the test input with `conv_thr = 1.D-10` at the original
+positions and with the x (or y) coordinate of the first atom changed by +0.01 and
+-0.01 bohr, and compare `-(E(+) - E(-)) / 0.02` with the force printed for that atom;
+then do the same with `field_aware = .FALSE.`. If the forces are corrected, the two
+routines can be restructured like the other two: every term of
+`calc_ion_field_partial` contains the gradient or the hessian of one sphere, so it
+lives on the box of that sphere, and the hessian of the potential of a smeared ion,
+which is now transformed once for every pair of ions, only depends on one of them.
+
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by
