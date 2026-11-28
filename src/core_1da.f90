@@ -104,6 +104,7 @@ MODULE class_core_1da
         PROCEDURE :: calc_grad_vms => calc_1da_grad_vms
         !
         PROCEDURE :: calc_vms_gcs => calc_1da_vms_gcs
+        PROCEDURE :: calc_vms_gcs_add => calc_1da_vms_gcs_add
         PROCEDURE :: calc_grad_vms_gcs => calc_1da_grad_vms_gcs
 
         !--------------------------------------------------------------------------------
@@ -1206,7 +1207,44 @@ CONTAINS
         TYPE(environ_density), INTENT(INOUT) :: v
         TYPE(environ_semiconductor_base), INTENT(INOUT) :: semiconductor
         !
-        REAL(DP), POINTER :: vms_gcs(:)
+        REAL(DP) :: charge, dipole(3), quadrupole(3)
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_1da_vms_gcs'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. ASSOCIATED(v%cell, charges%cell)) &
+            CALL io%error(routine, 'Missmatch in domains of potential and charges', 1)
+        !
+        CALL this%calc_vperiodic_moments(charges, charge, dipole, quadrupole)
+        !
+        CALL this%calc_vms_gcs_add(electrolyte, semiconductor, charge, dipole, &
+                                   quadrupole, v)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_1da_vms_gcs
+    !------------------------------------------------------------------------------------
+    !>
+    !! Adds to v, the potential of charges with the given multipoles
+    !! (calc_vperiodic_moments), the parabolic correction referred to the average of
+    !! the corrected potential at the edge of the slab, where it is, on the device
+    !! when it is there. The quantities of the Mott-Schottky model that the outer
+    !! loop on the charge of the slab needs are then computed on the host from the
+    !! corrected potential and stored in semiconductor.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_1da_vms_gcs_add(this, electrolyte, semiconductor, charge, dipole, &
+                                    quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_1da), INTENT(IN) :: this
+        TYPE(environ_electrolyte_base), INTENT(IN) :: electrolyte
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        TYPE(environ_semiconductor_base), INTENT(INOUT) :: semiconductor
         !
         INTEGER :: i, icount, ir, j, k, naxis, z_cut_idx, avg_window
         !
@@ -1215,16 +1253,12 @@ CONTAINS
         REAL(DP) :: arg, const, depletion_length
         REAL(DP) :: v_cut, v_edge, z_cut, z_val
         REAL(DP) :: asinh, coth, acoth
-        REAL(DP) :: max_axis
         REAL(DP) :: area
-        REAL(DP) :: charge, dipole(3), quadrupole(3)
         !
         REAL(DP), DIMENSION(:), ALLOCATABLE :: current_pot, subtracted_pot, avgd_pot
         REAL(DP), DIMENSION(:), ALLOCATABLE :: flatband_pot
         !
         LOGICAL :: physical
-        !
-        TYPE(environ_density), TARGET :: local
         !
         CHARACTER(LEN=80) :: routine = 'calc_1da_vms_gcs'
         !
@@ -1233,9 +1267,6 @@ CONTAINS
         CALL env_start_clock(routine)
         !
         !--------------------------------------------------------------------------------
-        !
-        IF (.NOT. ASSOCIATED(v%cell, charges%cell)) &
-            CALL io%error(routine, 'Missmatch in domains of potential and charges', 1)
         !
         IF (.NOT. ASSOCIATED(v%cell, this%cell)) &
             CALL io%error(routine, "Mismatch in domains of potential and solver", 1)
@@ -1255,7 +1286,6 @@ CONTAINS
                    omega => v%cell%omega, &
                    slab_axis => this%axis, &
                    axis_length => this%size, &
-                   axis => this%x, &
                    permittivity_ms => semiconductor%permittivity, &
                    carrier_density => semiconductor%carrier_density, &
                    electrode_charge => semiconductor%electrode_charge, &
@@ -1269,61 +1299,39 @@ CONTAINS
             invkbt = 1.D0 / kbt
             !
             !----------------------------------------------------------------------------
-            ! Initialize local densities
             !
-            CALL local%init(v%cell)
-            !
-            vms_gcs => local%of_r
             area = omega / axis_length
             semiconductor%surf_area_per_sq_cm = area * 2.8002D-17
             ! value of 1 square bohr in cm^2
-            !
-            !----------------------------------------------------------------------------
-            !
-            CALL charges%multipoles(this%origin, charge, dipole, quadrupole)
-            ! compute multipoles of the system w.r.t the chosen origin
             !
             !----------------------------------------------------------------------------
             ! First apply parabolic correction
             !
             fact = e2 * tpi / omega
             const = -pi / 3.D0 * charge / axis_length * e2 - fact * quadrupole(slab_axis)
-            vms_gcs = -charge * axis(1, :)**2 + 2.D0 * dipole(slab_axis) * axis(1, :)
-            vms_gcs = fact * vms_gcs(:) + const
-            !
             !
             !----------------------------------------------------------------------------
-            ! Find the edge of the slab
+            ! Find the edge of the slab, and the average of the corrected potential on it
             !
-            max_axis = 0.0
-            !
-            DO i = 1, nnr
-                IF (axis(1, i) > max_axis) max_axis = axis(1, i)
-            END DO
-            !
-            v_edge = 0.D0
-            icount = 0
-            !
-            DO i = 1, nnr
-                !
-                IF (max_axis - axis(1, i) <= 0.1) THEN
-                    icount = icount + 1
-                    v_edge = v_edge + v%of_r(i) + vms_gcs(i)
-                END IF
-                !
-            END DO
+            CALL msgcs_edge_kernel(nnr, this%pdim, this%x, fact, const, charge, &
+                                   dipole(slab_axis), v%of_r, v_edge, icount)
             !
             CALL env_mp_sum(icount, comm)
             !
             CALL env_mp_sum(v_edge, comm)
             !
             v_edge = v_edge / DBLE(icount)
-            vms_gcs = vms_gcs - v_edge
             !
             !----------------------------------------------------------------------------
             ! Save in periodic changes to potential
             !
-            v%of_r = v%of_r + vms_gcs
+            CALL msgcs_potential_kernel(nnr, this%pdim, this%x, fact, const, charge, &
+                                        dipole(slab_axis), v_edge, v%of_r)
+            !
+            !----------------------------------------------------------------------------
+            ! The rest works on the host with the corrected potential
+            !
+            CALL v%device_update_host()
             !
             !----------------------------------------------------------------------------
             ! Compute physical properties - MS system
@@ -1463,7 +1471,6 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            CALL local%destroy()
             !
         END ASSOCIATE
         !
@@ -1482,7 +1489,7 @@ CONTAINS
 1004    FORMAT(1X, "MS potential               = ", F14.6)
         !
         !--------------------------------------------------------------------------------
-    END SUBROUTINE calc_1da_vms_gcs
+    END SUBROUTINE calc_1da_vms_gcs_add
     !------------------------------------------------------------------------------------
     !>
     !!
@@ -1496,24 +1503,17 @@ CONTAINS
         TYPE(environ_electrolyte_base), INTENT(IN) :: electrolyte
         TYPE(environ_semiconductor_base), INTENT(IN) :: semiconductor
         TYPE(environ_density), INTENT(IN) :: charges
+        !
         TYPE(environ_gradient), INTENT(INOUT) :: grad_v
         !
-        REAL(DP), POINTER :: grad_vms_gcs(:, :)
-        !
-        !
-        REAL(DP) :: kbt, invkbt
         REAL(DP) :: fact
-        REAL(DP) :: charge, dipole(0:3), quadrupole(3)
-        !
-        TYPE(environ_gradient), TARGET :: glocal
+        REAL(DP) :: charge, dipole(3), quadrupole(3)
         !
         CHARACTER(LEN=80) :: routine = 'calc_1da_grad_vms_gcs'
         !
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        !--------------------------------------------------------------------------------
         !
         IF (.NOT. ASSOCIATED(grad_v%cell, charges%cell)) &
             CALL io%error(routine, "Mismatch in domains of potential and charges", 1)
@@ -1529,38 +1529,29 @@ CONTAINS
             CALL io%error(routine, &
                           "Option not yet implemented: 1D Poisson-Boltzmann solver only for 2D systems", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (slab_axis => this%axis, &
-                   omega => grad_v%cell%omega, &
-                   axis => this%x)
+        ASSOCIATE (cell => grad_v%cell, &
+                   slab_axis => this%axis)
             !
             !----------------------------------------------------------------------------
+            ! Compute multipoles of the system with respect to the chosen origin
             !
-            kbt = semiconductor%temperature * k_boltzmann_ry
-            invkbt = 1.D0 / kbt
-            !
-            !----------------------------------------------------------------------------
-            ! Initialize local densities
-            !
-            CALL glocal%init(grad_v%cell)
-            !
-            grad_vms_gcs => glocal%of_r
+            CALL this%calc_vperiodic_moments(charges, charge, dipole, quadrupole)
             !
             !----------------------------------------------------------------------------
+            ! Add the gradient of parabolic correction, without its dipole term.
             !
-            CALL charges%multipoles(this%origin, charge, dipole, quadrupole)
-            ! compute multipoles of the system with respect to the chosen origin
+            ! This routine used to declare its dipole with bounds 0:3 and read element
+            ! slab_axis, which for a slab along z the multipoles never set and which
+            ! was zero in practice: the correction has always been applied without the
+            ! dipole term, and the ms_gcs example does not converge to a meaningful
+            ! state with it. The zero is now explicit; the multipoles are only used for
+            ! the charge.
             !
-            !----------------------------------------------------------------------------
-            ! compute the gradient of parabolic correction
+            fact = e2 * fpi / cell%omega
             !
-            fact = e2 * fpi / omega
-            grad_vms_gcs(slab_axis, :) = dipole(slab_axis) - charge * axis(1, :)
-            grad_vms_gcs = grad_vms_gcs * fact
-            grad_v%of_r = grad_v%of_r + grad_vms_gcs
-            !
-            CALL glocal%destroy()
+            CALL parabolic_gradient_kernel(cell%nnr, this%pdim, this%dim, slab_axis, &
+                                           this%x, fact, charge, 0.D0, 0.D0, 0.D0, &
+                                           0.D0, grad_v%of_r)
             !
         END ASSOCIATE
         !
@@ -1571,7 +1562,7 @@ CONTAINS
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
-    !               KERNELS OF THE PARABOLIC, GCS AND MS CORRECTIONS
+    !                            KERNELS OF THE CORRECTIONS
     !
     ! Plain-array kernels, offloaded with OpenACC: the arrays that are on the device
     ! are used there, the others are copied. The displacements of the grid points
@@ -1978,6 +1969,88 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE ms_potential_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Average of the corrected potential at the edge of the slab: sum of
+    !!
+    !!     v + pfact * (-charge * x**2 + 2 * ds * x) + const
+    !!
+    !! over the points within 0.1 of the largest x of the process, and their number
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE msgcs_edge_kernel(nnr, pdim, x, pfact, const, charge, ds, v, v_edge, &
+                                 icount)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, pdim
+        REAL(DP), INTENT(IN) :: x(pdim, nnr), v(nnr)
+        REAL(DP), INTENT(IN) :: pfact, const, charge, ds
+        !
+        REAL(DP), INTENT(OUT) :: v_edge
+        INTEGER, INTENT(OUT) :: icount
+        !
+        INTEGER :: i
+        REAL(DP) :: t, max_axis
+        !
+        !--------------------------------------------------------------------------------
+        !
+        max_axis = 0.0
+        !
+        !$acc parallel loop copyin(x) reduction(max:max_axis)
+        DO i = 1, nnr
+            max_axis = MAX(max_axis, x(1, i))
+        END DO
+        !
+        v_edge = 0.D0
+        icount = 0
+        !
+        !$acc parallel loop copyin(x, v) private(t) reduction(+:v_edge, icount)
+        DO i = 1, nnr
+            !
+            IF (max_axis - x(1, i) <= 0.1) THEN
+                t = -charge * x(1, i)**2 + 2.D0 * ds * x(1, i)
+                t = pfact * t + const
+                icount = icount + 1
+                v_edge = v_edge + v(i) + t
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE msgcs_edge_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! v = v + pfact * (-charge * x**2 + 2 * ds * x) + const - v_edge
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE msgcs_potential_kernel(nnr, pdim, x, pfact, const, charge, ds, v_edge, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, pdim
+        REAL(DP), INTENT(IN) :: x(pdim, nnr)
+        REAL(DP), INTENT(IN) :: pfact, const, charge, ds, v_edge
+        !
+        REAL(DP), INTENT(INOUT) :: v(nnr)
+        !
+        INTEGER :: i
+        REAL(DP) :: t
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copy(v) copyin(x) private(t)
+        DO i = 1, nnr
+            t = -charge * x(1, i)**2 + 2.D0 * ds * x(1, i)
+            t = pfact * t + const
+            t = t - v_edge
+            v(i) = v(i) + t
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE msgcs_potential_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

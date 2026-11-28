@@ -696,7 +696,6 @@ CONTAINS
         TYPE(environ_semiconductor), OPTIONAL, INTENT(INOUT) :: semiconductor
         !
         INTEGER :: i, nnr, ir_end
-        LOGICAL :: lcorrections
         REAL(DP) :: rznew, rzold, alpha, beta, pAp, delta_qm, delta_en, shift
         TYPE(environ_density) :: r, z, p, Ap, invsqrt
         !
@@ -800,12 +799,10 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! The iterations run on the device when compiled with OpenACC: the fields
             ! of the solver are placed there once, the Poisson solver and the kernels
-            ! below find them there. The corrections of the direct solver work on
-            ! the host, so z is synchronized around them.
+            ! below find them there, and so do the corrections of the direct solver.
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
-            lcorrections = this%direct%host_corrections()
             !
             CALL v%device_enter(.TRUE.)
             !
@@ -831,11 +828,7 @@ CONTAINS
                 !
                 CALL pcg_multiply(nnr, r%of_r, invsqrt%of_r, z%of_r)
                 !
-                IF (lcorrections) CALL z%device_update_host()
-                !
                 CALL this%direct%poisson(z, z, electrolyte, semiconductor)
-                !
-                IF (lcorrections) CALL z%device_update_device()
                 !
                 CALL pcg_scale(nnr, invsqrt%of_r, z%of_r)
                 !
@@ -1220,7 +1213,7 @@ CONTAINS
         TYPE(environ_density), POINTER :: eps, factsqrt
         !
         INTEGER :: i, nnr, ir_end
-        LOGICAL :: lcorrections, ldielectric
+        LOGICAL :: ldielectric
         REAL(DP) :: rznew, rzold, alpha, beta, pAp, delta_qm, delta_en, shift
         TYPE(environ_density) :: r, z, p, Ap, invsqrt
         !
@@ -1353,12 +1346,10 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! The iterations run on the device when compiled with OpenACC, as in
             ! generalized_sqrt: the fields of the solver are placed there once, the
-            ! Poisson solver and the kernels below find them there. The corrections
-            ! of the direct solver work on the host, so z is synchronized around them.
+            ! Poisson solver, its corrections and the kernels below find them there.
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
-            lcorrections = this%direct%host_corrections()
             ldielectric = PRESENT(dielectric)
             !
             CALL v%device_enter(.TRUE.)
@@ -1387,11 +1378,7 @@ CONTAINS
                     CALL pcg_copy(nnr, r%of_r, z%of_r)
                 END IF
                 !
-                IF (lcorrections) CALL z%device_update_host()
-                !
                 CALL this%direct%poisson(z, z)
-                !
-                IF (lcorrections) CALL z%device_update_device()
                 !
                 IF (ldielectric) CALL pcg_scale(nnr, invsqrt%of_r, z%of_r)
                 !

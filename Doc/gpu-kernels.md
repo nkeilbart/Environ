@@ -188,8 +188,21 @@ The Mott-Schottky correction (`ms_potential_kernel`, and the parabolic kernel fo
 its gradient) is treated in the same way. Against the original routines, in the same
 run (the two runs of `tests/pw_ms`): potential identical on the CPU and within 2e-16
 relative on the GPU; gradient within 2e-16 on the CPU and 1e-17 on the GPU. The
-combined Mott-Schottky and Gouy-Chapman-Stern correction (`ms-gcs`) is not ported:
-it still works on the host, and the solvers synchronize their fields around it.
+combined Mott-Schottky and Gouy-Chapman-Stern correction (`ms-gcs`) is treated in
+the same way (`msgcs_*_kernel`, and the parabolic kernel for its gradient); the
+quantities of the Mott-Schottky model that follow are still computed on the host from
+the corrected potential. Against the original expressions, in the same run, on the
+`ms_gcs` example (`examples/qe/pw/ms_gcs`), the only input that uses it: potential
+identical on the CPU and within 1e-16 relative on the GPU, gradient within 2e-16 and
+2e-17, multipoles identical and within 6e-14.
+
+The gradient of the `ms-gcs` correction has no dipole term. The original routine
+declared its dipole with bounds `0:3` and read element `slab_axis`, which the
+multipoles never set for a slab along z: it was zero with both compilers, so the term
+was absent in practice, and the example was produced that way. With the dipole term
+(bounds `1:3`) the example converges to about -49 V instead of -0.22 V. The kernel is
+now called with an explicit zero. Whether the term should be there is a question
+about the model, not about this port.
 
 The array `x` is now set to zero when it is allocated. Its elements for the points
 that are not physical, or not owned by the process, were never assigned before.
@@ -215,6 +228,17 @@ This predates the kernels and does not come from Environ:
 
 Consequences: CPU energies of two commits can only be compared down to about 1e-6 Ry
 with a normal build. Element-by-element checks made inside one run are not affected.
+
+### An example where it shows: `ms_gcs`
+
+The `ms_gcs` example converges its SCF to 1e-12 and then adjusts the charge of the
+slab in an outer loop until two Fermi levels match. Last-digit differences change the
+number of outer steps. Four runs of the same CPU binary (4 ranks) took 3 to 5 SCF
+runs and ended at -0.219, -0.226, -0.225 and -0.228 V; the first SCF energy was the
+same in all of them. With `FFTW_ESTIMATE` four runs were identical in every energy,
+every step count and the final potential (-0.22501498 V). The reference output
+shipped with the example (-0.229 V) is one sample of such a spread. The GPU build
+gives the same result at every run.
 
 ### Workaround for validation runs
 

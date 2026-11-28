@@ -116,6 +116,7 @@ MODULE class_core
         PROCEDURE :: calc_grad_vms
         !
         PROCEDURE :: calc_vms_gcs
+        PROCEDURE :: calc_vms_gcs_add
         PROCEDURE :: calc_grad_vms_gcs
         !
         GENERIC :: potential => calc_vperiodic, calc_vgcs, calc_vms, calc_vms_gcs
@@ -767,6 +768,31 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_vms_gcs
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vms_gcs_add(this, electrolyte, semiconductor, charge, dipole, &
+                                quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_electrolyte_base), INTENT(IN) :: electrolyte
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        TYPE(environ_semiconductor_base), INTENT(INOUT) :: semiconductor
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vms_gcs_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vms_gcs_add
     !------------------------------------------------------------------------------------
     !>
     !!

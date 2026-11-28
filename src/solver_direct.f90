@@ -75,8 +75,6 @@ MODULE class_solver_direct
         PROCEDURE :: grad_poisson_charges
         PROCEDURE :: grad_poisson_density
         !
-        PROCEDURE :: host_corrections
-        !
         !--------------------------------------------------------------------------------
     END TYPE solver_direct
     !------------------------------------------------------------------------------------
@@ -314,6 +312,30 @@ CONTAINS
         END IF
         !
         !--------------------------------------------------------------------------------
+        ! And for the combined Mott-Schottky and Gouy-Chapman-Stern correction
+        !
+        IF (this%corrections_method == 'ms-gcs') THEN
+            !
+            IF (.NOT. PRESENT(semiconductor)) &
+                CALL io%error(routine, "Missing semiconductor for the ms-gcs correction", 1)
+            !
+            IF (.NOT. PRESENT(electrolyte)) &
+                CALL io%error(routine, "Missing electrolyte for the ms-gcs correction", 1)
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vms_gcs_add(electrolyte%base, &
+                                                         semiconductor%base, charge, &
+                                                         dipole, quadrupole, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
         ! Using a local variable for the potential because the routine may be
         ! called with the same argument for charges and potential
         !
@@ -528,30 +550,6 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE grad_poisson_density
-    !------------------------------------------------------------------------------------
-    !>
-    !! True if the direct solver applies a correction that works on the host, so that
-    !! a caller that keeps its fields on the device has to synchronize them around
-    !! the solver. The parabolic, gcs and ms corrections work where the fields are;
-    !! the combined ms-gcs correction works on the host.
-    !!
-    !------------------------------------------------------------------------------------
-    LOGICAL FUNCTION host_corrections(this)
-        !--------------------------------------------------------------------------------
-        !
-        IMPLICIT NONE
-        !
-        CLASS(solver_direct), INTENT(IN) :: this
-        !
-        !--------------------------------------------------------------------------------
-        !
-        host_corrections = this%cores%has_corrections .AND. &
-                           this%corrections_method /= 'parabolic' .AND. &
-                           this%corrections_method /= 'gcs' .AND. &
-                           this%corrections_method /= 'ms'
-        !
-        !--------------------------------------------------------------------------------
-    END FUNCTION host_corrections
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

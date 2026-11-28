@@ -350,7 +350,6 @@ CONTAINS
         TYPE(environ_semiconductor), OPTIONAL, INTENT(INOUT) :: semiconductor
         !
         INTEGER :: i, nnr, ir_end
-        LOGICAL :: lcorrections
         REAL(DP) :: total, totpol, totzero, totiter, delta_qm, delta_en
         TYPE(environ_density) :: rhozero
         TYPE(environ_gradient) :: gradpoisson
@@ -413,14 +412,11 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! The iterations run on the device when compiled with OpenACC: the charges
             ! and the logarithmic gradient of the dielectric are placed there once,
-            ! the Poisson solver and the kernels below find them there. The
-            ! corrections of the direct solver work on the host: when one is active
-            ! the total charge is updated on the host, and the gradient of the
-            ! potential is exchanged at every iteration instead of kept on the device.
+            ! the Poisson solver, its corrections and the kernels below find them
+            ! there.
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
-            lcorrections = this%direct%host_corrections()
             !
             CALL charges%device_enter(.TRUE.)
             CALL rhozero%device_enter(.TRUE.)
@@ -430,8 +426,7 @@ CONTAINS
             CALL device_enter_array(SIZE(dielectric%gradlog%of_r), &
                                     dielectric%gradlog%of_r, .TRUE.)
             !
-            IF (.NOT. lcorrections) &
-                CALL device_enter_array(SIZE(gradpoisson%of_r), gradpoisson%of_r, .FALSE.)
+            CALL device_enter_array(SIZE(gradpoisson%of_r), gradpoisson%of_r, .FALSE.)
             !
             !----------------------------------------------------------------------------
             ! Start iterative algorithm
@@ -440,8 +435,6 @@ CONTAINS
                 !
                 CALL fp_total(nnr, charges%of_r, rhozero%of_r, rhoiter%of_r, &
                               rhotot%of_r)
-                !
-                IF (lcorrections) CALL rhotot%device_update_host()
                 !
                 CALL this%direct%grad_poisson(rhotot, gradpoisson, electrolyte, &
                                               semiconductor)
@@ -500,8 +493,7 @@ CONTAINS
             CALL device_delete_array(SIZE(dielectric%gradlog%of_r), &
                                      dielectric%gradlog%of_r)
             !
-            IF (.NOT. lcorrections) &
-                CALL device_delete_array(SIZE(gradpoisson%of_r), gradpoisson%of_r)
+            CALL device_delete_array(SIZE(gradpoisson%of_r), gradpoisson%of_r)
             !
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1008) delta_en, i
             !
