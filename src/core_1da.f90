@@ -71,6 +71,7 @@ MODULE class_core_1da
         REAL(DP) :: origin(3) = 0.D0 ! set later to system center of mass
         !
         REAL(DP), ALLOCATABLE :: x(:, :)
+        LOGICAL :: x_on_device = .FALSE. ! x has a copy on the accelerator
         !
         !--------------------------------------------------------------------------------
         ! Reduced arrays for optimization
@@ -89,6 +90,8 @@ MODULE class_core_1da
         PROCEDURE :: destroy => destroy_core_1da
         !
         PROCEDURE :: calc_vperiodic => calc_1da_vperiodic
+        PROCEDURE :: calc_vperiodic_moments => calc_1da_vperiodic_moments
+        PROCEDURE :: calc_vperiodic_add => calc_1da_vperiodic_add
         PROCEDURE :: calc_grad_vperiodic => calc_1da_grad_vperiodic
         PROCEDURE :: calc_fperiodic => calc_1da_fperiodic
         !
@@ -185,6 +188,10 @@ CONTAINS
         this%nnr = cell%nnr
         this%cell => cell
         ALLOCATE (this%x(this%pdim, this%nnr))
+        !
+        this%x = 0.D0
+        ! the points that are not physical, or not owned by the process, are never
+        ! set: zero, so that sums over all the points can skip the test
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE init_core_1da
@@ -294,6 +301,16 @@ CONTAINS
         this%r = disps(:, :count)
         !
         !--------------------------------------------------------------------------------
+        ! Keep a copy of the displacements on the device for the kernels of the
+        ! corrections (nothing is done without OpenACC)
+        !
+        IF (this%x_on_device) CALL device_delete_array(SIZE(this%x), this%x)
+        !
+        CALL device_enter_array(SIZE(this%x), this%x, .TRUE.)
+        !
+        this%x_on_device = .TRUE.
+        !
+        !--------------------------------------------------------------------------------
     END SUBROUTINE update_core_1da_origin
     !------------------------------------------------------------------------------------
     !>
@@ -316,6 +333,10 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        IF (this%x_on_device) CALL device_delete_array(SIZE(this%x), this%x)
+        !
+        this%x_on_device = .FALSE.
+        !
         DEALLOCATE (this%x)
         !
         IF (ALLOCATED(this%ir)) DEALLOCATE (this%ir)
@@ -334,6 +355,7 @@ CONTAINS
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !>
+    !! Adds the parabolic correction of the potential of the charges to v
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE calc_1da_vperiodic(this, charges, v)
@@ -346,25 +368,103 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: v
         !
-        REAL(DP), POINTER :: vperiodic(:)
+        REAL(DP) :: charge, dipole(3), quadrupole(3)
         !
-        INTEGER :: i
+        CHARACTER(LEN=80) :: routine = 'calc_1da_vperiodic'
         !
-        REAL(DP) :: fact
-        REAL(DP) :: const, charge, dipole(3), quadrupole(3)
+        !--------------------------------------------------------------------------------
         !
-        TYPE(environ_density), TARGET :: local
+        IF (.NOT. ASSOCIATED(v%cell, charges%cell)) &
+            CALL io%error(routine, "Mismatch in domains of potential and charges", 1)
+        !
+        CALL this%calc_vperiodic_moments(charges, charge, dipole, quadrupole)
+        !
+        CALL this%calc_vperiodic_add(charge, dipole, quadrupole, v)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_1da_vperiodic
+    !------------------------------------------------------------------------------------
+    !>
+    !! Multipoles of the charges with respect to the origin of the correction: the
+    !! only quantities that the parabolic correction needs from the charges. They
+    !! are returned separately from the correction itself (calc_vperiodic_add) so
+    !! that a potential can be computed in place of its charges and corrected
+    !! afterwards.
+    !!
+    !! With OpenACC the sums run on the device, on the charges that are found there
+    !! and on the displacements stored in x. For a slab (dim = 2) x only holds the
+    !! component along the axis, so only that component of the dipole and of the
+    !! quadrupole is computed, the only one that the correction uses; the others are
+    !! returned as zero.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_1da_vperiodic_moments(this, charges, charge, dipole, quadrupole)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_1da), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: charges
+        !
+        REAL(DP), INTENT(OUT) :: charge, dipole(3), quadrupole(3)
+        !
+#if defined(_OPENACC)
+        REAL(DP) :: sums(7)
+#endif
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_1da_vperiodic_moments'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL env_start_clock(routine)
+        !
+        IF (.NOT. ASSOCIATED(charges%cell, this%cell)) &
+            CALL io%error(routine, "Mismatch in domains of charges and solver", 1)
+        !
+#if defined(_OPENACC)
+        ASSOCIATE (cell => this%cell)
+            !
+            CALL parabolic_moments_kernel(cell%nnr, cell%ir_end, this%pdim, this%dim, &
+                                          this%axis, this%x, charges%of_r, sums)
+            !
+            CALL env_mp_sum(sums, cell%dfft%comm)
+            !
+            charge = sums(1) * cell%domega
+            dipole = sums(2:4) * cell%domega
+            quadrupole = sums(5:7) * cell%domega
+            !
+        END ASSOCIATE
+#else
+        CALL charges%multipoles(this%origin, charge, dipole, quadrupole, this%ir, this%r)
+#endif
+        !
+        CALL env_stop_clock(routine)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_1da_vperiodic_moments
+    !------------------------------------------------------------------------------------
+    !>
+    !! Adds to v the parabolic correction of the potential of charges with the given
+    !! multipoles (calc_vperiodic_moments)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_1da_vperiodic_add(this, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_1da), INTENT(IN) :: this
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        REAL(DP) :: fact, const, coef
         !
         CHARACTER(LEN=80) :: routine = 'calc_1da_vperiodic'
         !
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        !--------------------------------------------------------------------------------
-        !
-        IF (.NOT. ASSOCIATED(v%cell, charges%cell)) &
-            CALL io%error(routine, "Mismatch in domains of potential and charges", 1)
         !
         IF (.NOT. ASSOCIATED(v%cell, this%cell)) &
             CALL io%error(routine, "Mismatch in domains of potential and solver", 1)
@@ -373,24 +473,9 @@ CONTAINS
             CALL io%error(routine, &
                           "Parabolic correction in 0D is only for cubic cells", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (omega => v%cell%omega, &
-                   slab_axis => this%axis, &
-                   axis => this%x)
-            !
-            !----------------------------------------------------------------------------
-            ! Initialize local densities
-            !
-            CALL local%init(v%cell)
-            !
-            vperiodic => local%of_r
-            !
-            !----------------------------------------------------------------------------
-            ! Compute multipoles of the system with respect to the chosen origin
-            !
-            CALL charges%multipoles(this%origin, charge, dipole, quadrupole, this%ir, &
-                                    this%r)
+        ASSOCIATE (cell => v%cell, &
+                   omega => v%cell%omega, &
+                   slab_axis => this%axis)
             !
             !----------------------------------------------------------------------------
             ! Compute quadratic PBC correction
@@ -404,16 +489,7 @@ CONTAINS
                 const = madelung(1) * charge * e2 / omega**(1 / 3.D0) - &
                         fact * SUM(quadrupole) / 3.D0
                 !
-                vperiodic = 0.D0
-                !
-                DO i = 1, 3
-                    !
-                    vperiodic = vperiodic - charge * axis(i, :)**2 + &
-                                2.D0 * dipole(i) * axis(i, :)
-                    !
-                END DO
-                !
-                vperiodic = fact / 3.D0 * vperiodic + const
+                coef = fact / 3.D0
                 !
             CASE (1)
                 CALL io%error(routine, "Option not yet implemented", 1)
@@ -423,33 +499,29 @@ CONTAINS
                 const = -pi / 3.D0 * charge / this%size * e2 - &
                         fact * quadrupole(slab_axis)
                 !
-                vperiodic = -charge * axis(1, :)**2 + &
-                            2.D0 * dipole(slab_axis) * axis(1, :)
-                !
-                vperiodic = fact * vperiodic + const
+                coef = fact
                 !
             CASE (3)
                 const = 0.D0
-                vperiodic = 0.D0
+                coef = 0.D0
                 !
             CASE DEFAULT
                 CALL io%error(routine, "Unexpected system dimensions", 1)
                 !
             END SELECT
             !
-            v%of_r = v%of_r + vperiodic
-            !
-            !----------------------------------------------------------------------------
-            ! Clean up local densities
-            !
-            CALL local%destroy()
+            IF (this%dim == 0 .OR. this%dim == 2) &
+                CALL parabolic_potential_kernel(cell%nnr, this%pdim, this%dim, this%x, &
+                                                coef, const, charge, dipole(1), &
+                                                dipole(2), dipole(3), &
+                                                dipole(slab_axis), v%of_r)
             !
         END ASSOCIATE
         !
         CALL env_stop_clock(routine)
         !
         !--------------------------------------------------------------------------------
-    END SUBROUTINE calc_1da_vperiodic
+    END SUBROUTINE calc_1da_vperiodic_add
     !------------------------------------------------------------------------------------
     !>
     !! Note that in this subroutine the ionic density is implicit (and thus
@@ -468,14 +540,8 @@ CONTAINS
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad_v
         !
-        REAL(DP), POINTER :: gvperiodic(:, :)
-        !
-        INTEGER :: i
-        !
         REAL(DP) :: fact
         REAL(DP) :: charge, dipole(3), quadrupole(3)
-        !
-        TYPE(environ_gradient), TARGET :: glocal
         !
         CHARACTER(LEN=80) :: routine = 'calc_1da_grad_vperiodic'
         !
@@ -487,60 +553,38 @@ CONTAINS
         IF (.NOT. ASSOCIATED(grad_v%cell, this%cell)) &
             CALL io%error(routine, "Mismatch in domains of gradient and solver", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (slab_axis => this%axis, &
-                   axis => this%x)
-            !
-            !----------------------------------------------------------------------------
-            ! Initialize local densities
-            !
-            CALL glocal%init(grad_v%cell)
-            !
-            gvperiodic => glocal%of_r
+        ASSOCIATE (cell => grad_v%cell, &
+                   slab_axis => this%axis)
             !
             !----------------------------------------------------------------------------
             ! Compute multipoles of the system with respect to the chosen origin
             !
-            CALL charges%multipoles(this%origin, charge, dipole, quadrupole, this%ir, &
-                                    this%r)
+            CALL this%calc_vperiodic_moments(charges, charge, dipole, quadrupole)
             !
             !----------------------------------------------------------------------------
-            ! Compute gradient of periodic images correction
+            ! Add the gradient of the periodic images correction to the total
+            ! gradient of the potential
             !
-            fact = e2 * fpi / grad_v%cell%omega
+            fact = e2 * fpi / cell%omega
             !
             SELECT CASE (this%dim)
                 !
-            CASE (0)
+            CASE (0, 2)
                 !
-                DO i = 1, 3
-                    gvperiodic(i, :) = (dipole(i) - charge * axis(i, :)) / 3.D0
-                END DO
+                CALL parabolic_gradient_kernel(cell%nnr, this%pdim, this%dim, &
+                                               slab_axis, this%x, fact, charge, &
+                                               dipole(1), dipole(2), dipole(3), &
+                                               dipole(slab_axis), grad_v%of_r)
                 !
             CASE (1)
                 CALL io%error(routine, "Option not yet implemented", 1)
                 !
-            CASE (2)
-                gvperiodic(slab_axis, :) = dipole(slab_axis) - charge * axis(1, :)
-                !
             CASE (3)
-                gvperiodic = 0.D0
                 !
             CASE DEFAULT
                 CALL io%error(routine, "Unexpected system dimensions", 1)
                 !
             END SELECT
-            !
-            gvperiodic = gvperiodic * fact
-            !
-            grad_v%of_r = grad_v%of_r + gvperiodic
-            ! sum the periodic contribution to the total gradient of the potential
-            !
-            !----------------------------------------------------------------------------
-            ! Clean up local densities
-            !
-            CALL glocal%destroy()
             !
         END ASSOCIATE
         !
@@ -1734,6 +1778,182 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_1da_grad_vms_gcs
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                         KERNELS OF THE PARABOLIC CORRECTION
+    !
+    ! Plain-array kernels, offloaded with OpenACC: the arrays that are on the device
+    ! are used there, the others are copied. The displacements of the grid points
+    ! from the origin of the correction are read from x, which update_origin keeps
+    ! on the device: the correction is discontinuous half a cell away from its
+    ! origin, so a displacement recomputed there could select the other periodic
+    ! image of a point that lies on the discontinuity.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! sums = sum over the first n points (the points owned by this process) of rho
+    !! (1), of rho * x (2:4) and of rho * x**2 (5:7). For dim = 2 x only has the
+    !! component along slab_axis, and the other components of the sums are zero.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE parabolic_moments_kernel(nnr, n, pdim, dim, slab_axis, x, rho, sums)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, n, pdim, dim, slab_axis
+        REAL(DP), INTENT(IN) :: x(pdim, nnr), rho(n)
+        !
+        REAL(DP), INTENT(OUT) :: sums(7)
+        !
+        INTEGER :: i
+        REAL(DP) :: c, d1, d2, d3, q1, q2, q3
+        !
+        !--------------------------------------------------------------------------------
+        !
+        c = 0.D0
+        d1 = 0.D0
+        d2 = 0.D0
+        d3 = 0.D0
+        q1 = 0.D0
+        q2 = 0.D0
+        q3 = 0.D0
+        !
+        IF (dim == 0) THEN
+            !
+            !$acc parallel loop copyin(rho, x) reduction(+:c, d1, d2, d3, q1, q2, q3)
+            DO i = 1, n
+                c = c + rho(i)
+                d1 = d1 + rho(i) * x(1, i)
+                d2 = d2 + rho(i) * x(2, i)
+                d3 = d3 + rho(i) * x(3, i)
+                q1 = q1 + rho(i) * x(1, i)**2
+                q2 = q2 + rho(i) * x(2, i)**2
+                q3 = q3 + rho(i) * x(3, i)**2
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop copyin(rho, x) reduction(+:c, d1, q1)
+            DO i = 1, n
+                c = c + rho(i)
+                d1 = d1 + rho(i) * x(1, i)
+                q1 = q1 + rho(i) * x(1, i)**2
+            END DO
+            !
+        END IF
+        !
+        sums = 0.D0
+        sums(1) = c
+        !
+        IF (dim == 0) THEN
+            sums(2) = d1
+            sums(3) = d2
+            sums(4) = d3
+            sums(5) = q1
+            sums(6) = q2
+            sums(7) = q3
+        ELSE
+            sums(1 + slab_axis) = d1
+            sums(4 + slab_axis) = q1
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE parabolic_moments_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! v = v + coef * (-charge * x**2 + 2 * dipole . x) + const, with x the
+    !! displacement from the origin (dim = 0, dipole = d1, d2, d3) or its component
+    !! along the axis of the slab (dim = 2, dipole = ds)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE parabolic_potential_kernel(nnr, pdim, dim, x, coef, const, charge, d1, &
+                                          d2, d3, ds, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, pdim, dim
+        REAL(DP), INTENT(IN) :: x(pdim, nnr)
+        REAL(DP), INTENT(IN) :: coef, const, charge, d1, d2, d3, ds
+        !
+        REAL(DP), INTENT(INOUT) :: v(nnr)
+        !
+        INTEGER :: i
+        REAL(DP) :: t
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (dim == 0) THEN
+            !
+            !$acc parallel loop copy(v) copyin(x) private(t)
+            DO i = 1, nnr
+                t = 0.D0
+                t = t - charge * x(1, i)**2 + 2.D0 * d1 * x(1, i)
+                t = t - charge * x(2, i)**2 + 2.D0 * d2 * x(2, i)
+                t = t - charge * x(3, i)**2 + 2.D0 * d3 * x(3, i)
+                t = coef * t + const
+                v(i) = v(i) + t
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop copy(v) copyin(x) private(t)
+            DO i = 1, nnr
+                t = -charge * x(1, i)**2 + 2.D0 * ds * x(1, i)
+                t = coef * t + const
+                v(i) = v(i) + t
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE parabolic_potential_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! grad = grad + fact * (dipole - charge * x) / 3 (dim = 0, dipole = d1, d2, d3),
+    !! or the same without the factor 1 / 3 for the component along slab_axis only
+    !! (dim = 2, dipole = ds)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE parabolic_gradient_kernel(nnr, pdim, dim, slab_axis, x, fact, charge, &
+                                         d1, d2, d3, ds, grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, pdim, dim, slab_axis
+        REAL(DP), INTENT(IN) :: x(pdim, nnr)
+        REAL(DP), INTENT(IN) :: fact, charge, d1, d2, d3, ds
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, nnr)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (dim == 0) THEN
+            !
+            !$acc parallel loop copy(grad) copyin(x)
+            DO i = 1, nnr
+                grad(1, i) = grad(1, i) + (d1 - charge * x(1, i)) / 3.D0 * fact
+                grad(2, i) = grad(2, i) + (d2 - charge * x(2, i)) / 3.D0 * fact
+                grad(3, i) = grad(3, i) + (d3 - charge * x(3, i)) / 3.D0 * fact
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop copy(grad) copyin(x)
+            DO i = 1, nnr
+                grad(slab_axis, i) = grad(slab_axis, i) + (ds - charge * x(1, i)) * fact
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE parabolic_gradient_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

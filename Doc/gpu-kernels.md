@@ -143,6 +143,42 @@ What this would and would not achieve:
 - On the GPU the result still would not be bit-for-bit equal to the CPU result,
   because `EXP` and the error function are evaluated by different code.
 
+## The parabolic correction reads stored displacements
+
+The kernels of the parabolic periodic-boundary correction (`src/core_1da.f90`,
+`parabolic_*_kernel`) do not follow the choice made above. They read the displacement
+of each grid point from the origin of the correction from the stored array `x`, on
+the CPU and on the device, where `update_origin` keeps a copy of it: 8 bytes per grid
+point for a slab, 24 for an isolated system.
+
+The reason is that this correction is discontinuous half a cell away from its origin.
+A grid point that lies on that plane has two periodic images at the same distance,
+and a displacement recomputed from the index can differ from the stored one in the
+last digit and select the other image. A first version that computed the positions
+on the device differed from the original at such points by up to 12 percent of the
+largest value of the potential (71 of 1619 calls over the test suites), which is not
+a rounding difference. The functions of the first section are continuous at their
+cutoff to within exp(-25), so they do not have this problem.
+
+Measured against the original array expressions, in the same run, on the points
+owned by the process (both test suites, plus two inputs that combine the fixed-point
+solver with the correction, isolated and slab, for the gradient):
+
+| Quantity | CPU (gfortran 15.2) | GPU (nvfortran 26.11) |
+|---|---|---|
+| Correction of the potential | identical | identical |
+| Multipoles of the charges | identical | 5e-12 relative |
+| Correction of the gradient | 2e-16 relative | 1e-16 relative |
+
+On the device the multipoles are sums in a different order. For a slab only the
+component of the dipole and of the quadrupole along the axis is computed there, the
+only one the correction uses. The last-digit difference of the gradient is present
+on both builds and was not traced further; the arithmetic is the same, and the
+multiplication and the addition that were in separate loops are now in one.
+
+The array `x` is now set to zero when it is allocated. Its elements for the points
+that are not physical, or not owned by the process, were never assigned before.
+
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by

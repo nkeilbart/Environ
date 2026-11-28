@@ -420,7 +420,7 @@ CONTAINS
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
-            lcorrections = this%direct%cores%has_corrections
+            lcorrections = this%direct%host_corrections()
             !
             CALL charges%device_enter(.TRUE.)
             CALL rhozero%device_enter(.TRUE.)

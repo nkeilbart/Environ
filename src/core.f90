@@ -102,6 +102,8 @@ MODULE class_core
         ! Corrections
         !
         PROCEDURE :: calc_vperiodic
+        PROCEDURE :: calc_vperiodic_moments
+        PROCEDURE :: calc_vperiodic_add
         PROCEDURE :: calc_grad_vperiodic
         PROCEDURE :: calc_fperiodic
         !
@@ -511,6 +513,50 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_vperiodic
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vperiodic_moments(this, charges, charge, dipole, quadrupole)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: charges
+        !
+        REAL(DP), INTENT(OUT) :: charge, dipole(3), quadrupole(3)
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vperiodic_moments'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vperiodic_moments
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vperiodic_add(this, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vperiodic_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vperiodic_add
     !------------------------------------------------------------------------------------
     !>
     !!

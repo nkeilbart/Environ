@@ -75,6 +75,8 @@ MODULE class_solver_direct
         PROCEDURE :: grad_poisson_charges
         PROCEDURE :: grad_poisson_density
         !
+        PROCEDURE :: host_corrections
+        !
         !--------------------------------------------------------------------------------
     END TYPE solver_direct
     !------------------------------------------------------------------------------------
@@ -229,6 +231,7 @@ CONTAINS
         TYPE(environ_density), INTENT(INOUT) :: v
         TYPE(environ_semiconductor), OPTIONAL, INTENT(INOUT) :: semiconductor
         !
+        REAL(DP) :: charge, dipole(3), quadrupole(3)
         TYPE(environ_density) :: local
         !
         CHARACTER(LEN=80) :: routine = 'poisson_density'
@@ -246,6 +249,24 @@ CONTAINS
         IF (.NOT. this%cores%has_corrections) THEN
             !
             CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! The parabolic correction only needs the multipoles of the charges: they are
+        ! computed before the potential, which can then be computed in place and
+        ! corrected, on the device when the fields are there
+        !
+        IF (this%corrections_method == 'parabolic') THEN
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vperiodic_add(charge, dipole, quadrupole, v)
             !
             RETURN
             !
@@ -466,6 +487,27 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE grad_poisson_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! True if the direct solver applies a correction that works on the host, so that
+    !! a caller that keeps its fields on the device has to synchronize them around
+    !! the solver. The parabolic correction works where the fields are.
+    !!
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION host_corrections(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(solver_direct), INTENT(IN) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        host_corrections = this%cores%has_corrections .AND. &
+                           this%corrections_method /= 'parabolic'
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION host_corrections
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

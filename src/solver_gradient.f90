@@ -805,7 +805,7 @@ CONTAINS
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
-            lcorrections = this%direct%cores%has_corrections
+            lcorrections = this%direct%host_corrections()
             !
             CALL v%device_enter(.TRUE.)
             !
@@ -1358,7 +1358,7 @@ CONTAINS
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
-            lcorrections = this%direct%cores%has_corrections
+            lcorrections = this%direct%host_corrections()
             ldielectric = PRESENT(dielectric)
             !
             CALL v%device_enter(.TRUE.)
