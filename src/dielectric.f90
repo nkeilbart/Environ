@@ -76,6 +76,10 @@ MODULE class_dielectric
         !
         LOGICAL :: lupdate = .FALSE.
         !
+        LOGICAL :: fields_on_device = .FALSE.
+        ! the fields built by of_boundary are kept on the device (when the boundary
+        ! keeps its own there) and are copied to the host only when asked for
+        !
         !--------------------------------------------------------------------------------
         ! Basic properties of the dielectric space from input
         !
@@ -143,6 +147,8 @@ MODULE class_dielectric
         PROCEDURE, PRIVATE :: update_background => update_dielectric_background
         !
         PROCEDURE :: printout => print_environ_dielectric
+        !
+        PROCEDURE :: sync_host => sync_host_dielectric
         !
         !--------------------------------------------------------------------------------
     END TYPE environ_dielectric
@@ -365,6 +371,31 @@ CONTAINS
         !
         NULLIFY (this%boundary)
         !
+        IF (this%fields_on_device) THEN
+            !
+            CALL this%background%device_delete()
+            !
+            CALL this%epsilon%device_delete()
+            !
+            CALL this%depsilon%device_delete()
+            !
+            CALL device_delete_array(SIZE(this%gradlog%of_r), this%gradlog%of_r)
+            !
+            CALL this%gradlog%modulus%device_delete()
+            !
+            IF (this%need_gradient) THEN
+                !
+                CALL device_delete_array(SIZE(this%gradient%of_r), this%gradient%of_r)
+                !
+                CALL this%gradient%modulus%device_delete()
+                !
+            END IF
+            !
+            IF (this%need_factsqrt) CALL this%factsqrt%device_delete()
+            !
+            this%fields_on_device = .FALSE.
+        END IF
+        !
         CALL this%background%destroy()
         !
         IF (this%nregions > 0) THEN
@@ -410,7 +441,7 @@ CONTAINS
         !
         CLASS(environ_dielectric), INTENT(INOUT) :: this
         !
-        LOGICAL :: lelectronic
+        LOGICAL :: lelectronic, ldev
         !
         CHARACTER(LEN=80) :: routine = 'dielectric_of_boundary'
         !
@@ -436,6 +467,40 @@ CONTAINS
             !
         END SELECT
         !
+        !--------------------------------------------------------------------------------
+        ! When the boundary keeps its fields on the device, the dielectric is built
+        ! there and its fields stay there too: they are placed on the device at the
+        ! first call (the moduli with their values, as they are only written on the
+        ! points owned by the process)
+        !
+        ldev = this%boundary%fields_on_device
+        !
+        IF (ldev .AND. .NOT. this%fields_on_device) THEN
+            !
+            CALL this%background%device_enter(.TRUE.)
+            !
+            CALL this%epsilon%device_enter(.FALSE.)
+            !
+            CALL this%depsilon%device_enter(.FALSE.)
+            !
+            CALL device_enter_array(SIZE(this%gradlog%of_r), this%gradlog%of_r, .FALSE.)
+            !
+            CALL this%gradlog%modulus%device_enter(.TRUE.)
+            !
+            IF (this%need_gradient) THEN
+                !
+                CALL device_enter_array(SIZE(this%gradient%of_r), this%gradient%of_r, &
+                                        .FALSE.)
+                !
+                CALL this%gradient%modulus%device_enter(.TRUE.)
+                !
+            END IF
+            !
+            IF (this%need_factsqrt) CALL this%factsqrt%device_enter(.FALSE.)
+            !
+            this%fields_on_device = .TRUE.
+        END IF
+        !
         ASSOCIATE (nnr => this%epsilon%cell%nnr, &
                    ir_end => this%epsilon%cell%ir_end, &
                    eps => this%epsilon%of_r, &
@@ -448,7 +513,7 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Compute epsilon(r) and its derivative wrt boundary
             !
-            CALL dielectric_epsilon_kernel(nnr, lelectronic, const, scal, eps, deps)
+            CALL dielectric_epsilon_kernel(nnr, lelectronic, const, scal, eps, deps, ldev)
             !
             !----------------------------------------------------------------------------
             ! If needed, compute derived quantites. Each kernel works out the
@@ -459,19 +524,19 @@ CONTAINS
                 !
                 CALL dielectric_gradient_kernel(nnr, ir_end, lelectronic, .TRUE., const, &
                                                 eps, deps, gradscal, this%gradlog%of_r, &
-                                                this%gradlog%modulus%of_r)
+                                                this%gradlog%modulus%of_r, ldev)
                 !
                 IF (this%need_gradient) &
                     CALL dielectric_gradient_kernel(nnr, ir_end, lelectronic, .FALSE., &
                                                     const, eps, deps, gradscal, &
                                                     this%gradient%of_r, &
-                                                    this%gradient%modulus%of_r)
+                                                    this%gradient%modulus%of_r, ldev)
                 !
                 IF (this%need_factsqrt) &
                     CALL dielectric_factsqrt_kernel(nnr, lelectronic, const, eps, deps, &
                                                     gradscalmod, &
                                                     this%boundary%laplacian%of_r, &
-                                                    this%factsqrt%of_r)
+                                                    this%factsqrt%of_r, ldev)
                 !
             ELSE
                 !
@@ -482,14 +547,15 @@ CONTAINS
                                                             .TRUE., const, scal, eps, &
                                                             deps, gradscal, gradback, &
                                                             this%gradlog%of_r, &
-                                                            this%gradlog%modulus%of_r)
+                                                            this%gradlog%modulus%of_r, ldev)
                     !
                     IF (this%need_gradient) &
                         CALL dielectric_gradient_regions_kernel(nnr, ir_end, lelectronic, &
                                                                 .FALSE., const, scal, eps, &
                                                                 deps, gradscal, gradback, &
                                                                 this%gradient%of_r, &
-                                                                this%gradient%modulus%of_r)
+                                                                this%gradient%modulus%of_r, &
+                                                                ldev)
                     !
                     IF (this%need_factsqrt) THEN
                         !
@@ -503,7 +569,8 @@ CONTAINS
                                                                     gradscal, gradscalmod, &
                                                                     laplscal, gradback, &
                                                                     gradbackmod, laplback, &
-                                                                    this%factsqrt%of_r)
+                                                                    this%factsqrt%of_r, &
+                                                                    ldev)
                             !
                         END ASSOCIATE
                         !
@@ -514,6 +581,23 @@ CONTAINS
             END IF
             !
         END ASSOCIATE
+        !
+        !--------------------------------------------------------------------------------
+        ! The host copies of the fields are now out of date
+        !
+        IF (ldev) THEN
+            !
+            CALL this%epsilon%device_mark_stale()
+            !
+            CALL this%depsilon%device_mark_stale()
+            !
+            CALL this%gradlog%device_mark_stale()
+            !
+            IF (this%need_gradient) CALL this%gradient%device_mark_stale()
+            !
+            IF (this%need_factsqrt) CALL this%factsqrt%device_mark_stale()
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE dielectric_of_boundary
@@ -537,6 +621,7 @@ CONTAINS
         TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: dedielectric
         !
         TYPE(environ_gradient) :: gradient
+        LOGICAL :: ldev
         !
         CHARACTER(LEN=80) :: routine = 'dielectric_of_potential'
         !
@@ -554,6 +639,14 @@ CONTAINS
         !
         CALL gradient%init(charges%cell)
         !
+        !--------------------------------------------------------------------------------
+        ! When the fields of the dielectric are on the device the gradient of the
+        ! potential is computed and used there, and only the results come back
+        !
+        ldev = this%fields_on_device
+        !
+        IF (ldev) CALL device_enter_array(SIZE(gradient%of_r), gradient%of_r, .FALSE.)
+        !
         CALL this%boundary%cores%derivatives%gradient(potential, gradient)
         !
         ASSOCIATE (nnr => charges%cell%nnr, &
@@ -561,13 +654,16 @@ CONTAINS
             !
             CALL dielectric_polarization_kernel(nnr, ir_end, this%gradlog%of_r, &
                                                 gradient%of_r, charges%of_r, &
-                                                this%epsilon%of_r, this%density%of_r)
+                                                this%epsilon%of_r, this%density%of_r, ldev)
             !
             IF (PRESENT(dedielectric)) &
                 CALL dielectric_deboundary_kernel(nnr, ir_end, gradient%of_r, &
-                                                  this%depsilon%of_r, dedielectric%of_r)
+                                                  this%depsilon%of_r, dedielectric%of_r, &
+                                                  ldev)
             !
         END ASSOCIATE
+        !
+        IF (ldev) CALL device_delete_array(SIZE(gradient%of_r), gradient%of_r)
         !
         CALL gradient%destroy()
         !
@@ -682,7 +778,13 @@ CONTAINS
         !
         this%background%of_r = this%constant
         !
-        IF (this%nregions <= 0) RETURN
+        IF (this%nregions <= 0) THEN
+            !
+            CALL this%background%device_update_device()
+            !
+            RETURN
+            !
+        END IF
         !
         this%gradbackground%of_r = 0.D0
         !
@@ -747,10 +849,40 @@ CONTAINS
         !--------------------------------------------------------------------------------
         ! Output current state
         !
+        CALL this%background%device_update_device()
+        !
         IF (.NOT. this%lupdate) CALL this%printout()
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE update_dielectric_background
+    !------------------------------------------------------------------------------------
+    !>
+    !! Makes the host values of the fields built by of_boundary current, when they
+    !! are kept on the device (fields_on_device). Code that reads a single field on
+    !! the host can call device_sync_host on that field instead.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sync_host_dielectric(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_dielectric), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL this%epsilon%device_sync_host()
+        !
+        CALL this%depsilon%device_sync_host()
+        !
+        CALL this%gradlog%device_sync_host()
+        !
+        IF (this%need_gradient) CALL this%gradient%device_sync_host()
+        !
+        IF (this%need_factsqrt) CALL this%factsqrt%device_sync_host()
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sync_host_dielectric
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
@@ -895,12 +1027,12 @@ CONTAINS
     ! with respect to the boundary and to the background follow from it and are
     ! computed where they are used.
     !
-    ! They are ordinary loops also when compiled with OpenACC. The fields of the
-    ! boundary that they read and the fields of the dielectric that they write are
-    ! kept on the host, and copying them to the device and back at every call takes
+    ! With OpenACC they run on the device when the boundary keeps its fields there
+    ! (ldev): the fields of the dielectric are then kept on the device as well, so
+    ! that nothing is copied. For a boundary that is built on the host they are
+    ! ordinary loops: copying the fields to the device and back at every call takes
     ! longer than the loops themselves (96 water molecules, 108x108x160 grid: 19 ms
-    ! per call offloaded, 9 ms on the host). They can be offloaded once those fields
-    ! are kept on the device.
+    ! per call offloaded, 9 ms on the host).
     !
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
@@ -908,12 +1040,13 @@ CONTAINS
     !! eps = permittivity, deps = its derivative with respect to the boundary
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE dielectric_epsilon_kernel(n, lelectronic, const, scal, eps, deps)
+    SUBROUTINE dielectric_epsilon_kernel(n, lelectronic, const, scal, eps, deps, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n
+        LOGICAL, INTENT(IN) :: ldev
         LOGICAL, INTENT(IN) :: lelectronic
         REAL(DP), INTENT(IN) :: const(n), scal(n)
         !
@@ -925,6 +1058,7 @@ CONTAINS
         !
         IF (lelectronic) THEN
             !
+            !$acc parallel loop if(ldev) copyin(const, scal) copyout(eps, deps)
             DO i = 1, n
                 eps(i) = EXP(LOG(const(i)) * (1.D0 - scal(i)))
                 deps(i) = -eps(i) * LOG(const(i))
@@ -932,6 +1066,7 @@ CONTAINS
             !
         ELSE
             !
+            !$acc parallel loop if(ldev) copyin(const, scal) copyout(eps, deps)
             DO i = 1, n
                 eps(i) = 1.D0 + (const(i) - 1.D0) * (1.D0 - scal(i))
                 deps(i) = (1.D0 - const(i))
@@ -950,12 +1085,13 @@ CONTAINS
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE dielectric_gradient_kernel(n, ir_end, lelectronic, llog, const, eps, &
-                                          deps, gradscal, grad, modulus)
+                                          deps, gradscal, grad, modulus, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: ldev
         LOGICAL, INTENT(IN) :: lelectronic, llog
         REAL(DP), INTENT(IN) :: const(n), eps(n), deps(n), gradscal(3, n)
         !
@@ -967,6 +1103,9 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop if(ldev) copyin(const, eps, deps, gradscal) copyout(grad) &
+        !$acc & copy(modulus) &
+        !$acc & private(c)
         DO i = 1, n
             !
             IF (.NOT. llog) THEN
@@ -997,12 +1136,13 @@ CONTAINS
     !------------------------------------------------------------------------------------
     SUBROUTINE dielectric_gradient_regions_kernel(n, ir_end, lelectronic, llog, const, &
                                                   scal, eps, deps, gradscal, gradback, &
-                                                  grad, modulus)
+                                                  grad, modulus, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: ldev
         LOGICAL, INTENT(IN) :: lelectronic, llog
         REAL(DP), INTENT(IN) :: const(n), scal(n), eps(n), deps(n)
         REAL(DP), INTENT(IN) :: gradscal(3, n), gradback(3, n)
@@ -1015,6 +1155,9 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop if(ldev) copyin(const, scal, eps, deps, gradscal, gradback) &
+        !$acc & copyout(grad) copy(modulus) &
+        !$acc & private(c, cb)
         DO i = 1, n
             !
             IF (lelectronic) THEN
@@ -1056,12 +1199,13 @@ CONTAINS
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE dielectric_factsqrt_kernel(n, lelectronic, const, eps, deps, gradscalmod, &
-                                          laplscal, factsqrt)
+                                          laplscal, factsqrt, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n
+        LOGICAL, INTENT(IN) :: ldev
         LOGICAL, INTENT(IN) :: lelectronic
         REAL(DP), INTENT(IN) :: const(n), eps(n), deps(n), gradscalmod(n), laplscal(n)
         !
@@ -1072,6 +1216,9 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop if(ldev) copyin(const, eps, deps, gradscalmod, laplscal) &
+        !$acc & copyout(factsqrt) &
+        !$acc & private(d2eps, f)
         DO i = 1, n
             !
             IF (lelectronic) THEN
@@ -1100,12 +1247,13 @@ CONTAINS
     SUBROUTINE dielectric_factsqrt_regions_kernel(n, ir_end, lelectronic, lgradient, &
                                                   const, scal, eps, deps, gradscal, &
                                                   gradscalmod, laplscal, gradback, &
-                                                  gradbackmod, laplback, factsqrt)
+                                                  gradbackmod, laplback, factsqrt, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: ldev
         LOGICAL, INTENT(IN) :: lelectronic, lgradient
         REAL(DP), INTENT(IN) :: const(n), scal(n), eps(n), deps(n)
         REAL(DP), INTENT(IN) :: gradscal(3, n), gradscalmod(n), laplscal(n)
@@ -1119,6 +1267,10 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop if(ldev) copyin(const, scal, eps, deps, gradscal, gradscalmod) &
+        !$acc & copyin(laplscal, gradback, gradbackmod, laplback) copyout(factsqrt) &
+        !$acc & private(d2eps, deps_dback, d2eps_dback2, d2eps_dbackdbound, dot) &
+        !$acc & private(g1, g2, g3, gradepsmod2, f)
         DO i = 1, n
             !
             IF (lelectronic) THEN
@@ -1181,12 +1333,13 @@ CONTAINS
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE dielectric_polarization_kernel(n, ir_end, gradlog, gradv, charges, eps, &
-                                              density)
+                                              density, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: ldev
         REAL(DP), INTENT(IN) :: gradlog(3, n), gradv(3, n), charges(n), eps(n)
         !
         REAL(DP), INTENT(OUT) :: density(n)
@@ -1196,6 +1349,8 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop if(ldev) copyin(gradlog, gradv, charges, eps) copyout(density) &
+        !$acc & private(dot)
         DO i = 1, n
             !
             IF (i <= ir_end) THEN
@@ -1219,12 +1374,13 @@ CONTAINS
     !! energy with respect to the boundary
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE dielectric_deboundary_kernel(n, ir_end, gradv, deps, de)
+    SUBROUTINE dielectric_deboundary_kernel(n, ir_end, gradv, deps, de, ldev)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: ldev
         REAL(DP), INTENT(IN) :: gradv(3, n), deps(n)
         !
         REAL(DP), INTENT(OUT) :: de(n)
@@ -1234,6 +1390,8 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop if(ldev) copyin(gradv, deps) copyout(de) &
+        !$acc & private(modulus)
         DO i = 1, n
             !
             IF (i <= ir_end) THEN

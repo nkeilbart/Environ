@@ -77,6 +77,10 @@ MODULE class_boundary
         CHARACTER(LEN=80) :: mode ! choice of the interface
         INTEGER :: update_status = 0
         !
+        LOGICAL :: fields_on_device = .FALSE.
+        ! the fields of the boundary are kept on the device, where they are built,
+        ! and are copied to the host only when asked for (sync_host)
+        !
         !--------------------------------------------------------------------------------
         !
         TYPE(environ_cell), POINTER :: cell => NULL()
@@ -180,6 +184,9 @@ MODULE class_boundary
         PROCEDURE :: convolution => compute_convolution_deriv
         PROCEDURE :: calc_dsurface ! #TODO do we need this?
         PROCEDURE :: invert => invert_boundary
+        !
+        PROCEDURE :: sync_host => sync_host_boundary
+        PROCEDURE :: sync_host_extra => sync_host_boundary_extra
         !
         !--------------------------------------------------------------------------------
         ! Output
@@ -1060,6 +1067,8 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        CALL this%sync_host()
+        !
         this%scaled%of_r = 1.D0 - this%scaled%of_r
         !
         this%volume = this%scaled%integrate()
@@ -1076,7 +1085,65 @@ CONTAINS
         END IF
         !
         !--------------------------------------------------------------------------------
+        ! The fields were changed on the host: refresh their device copies, if any
+        !
+        CALL this%scaled%device_update_device()
+        !
+        IF (this%need_gradient) &
+            CALL device_update_device_array(SIZE(this%gradient%of_r), this%gradient%of_r)
+        !
+        IF (this%need_laplacian) CALL this%laplacian%device_update_device()
+        !
+        IF (this%need_hessian) CALL this%dsurface%device_update_device()
+        !
+        !--------------------------------------------------------------------------------
     END SUBROUTINE invert_boundary
+    !------------------------------------------------------------------------------------
+    !>
+    !! Makes the host values of the fields of the boundary current. A boundary that
+    !! is built on the device keeps its fields there (fields_on_device) and marks
+    !! their host copies as out of date; this copies back the ones that are. Code
+    !! that reads a single field on the host can call device_sync_host on that field
+    !! instead. Nothing is done for a boundary that is built on the host.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sync_host_boundary(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL this%scaled%device_sync_host()
+        !
+        IF (this%need_gradient) CALL this%gradient%device_sync_host()
+        !
+        IF (this%need_laplacian) CALL this%laplacian%device_sync_host()
+        !
+        IF (this%need_hessian) CALL this%dsurface%device_sync_host()
+        !
+        CALL this%sync_host_extra()
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sync_host_boundary
+    !------------------------------------------------------------------------------------
+    !>
+    !! Fields of the extended types, for sync_host: none by default
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sync_host_boundary_extra(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sync_host_boundary_extra
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !

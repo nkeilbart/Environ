@@ -355,6 +355,8 @@ CONTAINS
         !--------------------------------------------------------------------------------
         ! Compute exclusion function gamma(r) and dgamma/ds(r)
         !
+        CALL this%boundary%scaled%device_sync_host()
+        !
         this%gamma%of_r = 1.D0 - this%boundary%scaled%of_r
         this%dgamma%of_r = -1.D0
         !

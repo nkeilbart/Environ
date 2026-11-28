@@ -213,6 +213,8 @@ CONTAINS
         !
         IF (setup%lconfine) THEN
             !
+            CALL main%solvent%scaled%device_sync_host()
+            !
             CALL main%solvent%vconfine(setup%confine, main%vconfine)
             !
             CALL write_cube(main%vconfine, main%system_ions)
@@ -232,6 +234,9 @@ CONTAINS
             !
             IF (setup%lsoftsolvent) THEN
                 de_dboundary%of_r = 0.D0
+                !
+                IF (setup%lsurface) CALL main%solvent%dsurface%device_sync_host()
+                ! read on the host below
                 !
                 ! if surface tension greater than zero, calculate cavity contribution
                 IF (setup%lsurface) &
@@ -255,6 +260,8 @@ CONTAINS
                     IF (ldedielectric) THEN
                         de_dboundary%of_r = de_dboundary%of_r - dedielectric%of_r
                     ELSE
+                        CALL main%static%depsilon%device_sync_host()
+                        !
                         CALL main%static%de_dboundary(main%velectrostatic, de_dboundary)
                     END IF
                     !
@@ -267,6 +274,8 @@ CONTAINS
                 SELECT TYPE (solvent => main%solvent)
                     !
                 TYPE IS (environ_boundary_electronic)
+                    CALL solvent%dscaled%device_sync_host()
+                    !
                     main%vsoftcavity%of_r = de_dboundary%of_r * solvent%dscaled%of_r
                     !
                 END SELECT
@@ -286,6 +295,8 @@ CONTAINS
                 SELECT TYPE (boundary => main%electrolyte%boundary)
                     !
                 TYPE IS (environ_boundary_electronic)
+                    !
+                    CALL boundary%dscaled%device_sync_host()
                     !
                     main%vsoftcavity%of_r = main%vsoftcavity%of_r + &
                                             de_dboundary%of_r * boundary%dscaled%of_r
@@ -468,6 +479,11 @@ CONTAINS
             IF (setup%lrigidsolvent) THEN
                 de_dboundary%of_r = 0.D0
                 !
+                CALL main%solvent%sync_host()
+                !
+                IF (setup%lstatic) CALL main%static%depsilon%device_sync_host()
+                ! the fields of the boundary and of the dielectric are read on the host
+                !
                 ! if surface tension greater than zero, calculate cavity contribution
                 IF (setup%lsurface) &
                     CALL main%solvent%desurface_dboundary(setup%surface_tension, &
@@ -516,6 +532,8 @@ CONTAINS
             !
             IF (setup%lrigidelectrolyte) THEN
                 de_dboundary%of_r = 0.D0
+                !
+                CALL main%electrolyte%boundary%sync_host()
                 !
                 ! if electrolyte is present, add its non-electrostatic contribution
                 CALL main%electrolyte%de_dboundary(de_dboundary)
@@ -639,6 +657,8 @@ CONTAINS
             IF (setup%lsoftsolvent) THEN
                 dv_dboundary%of_r = 0.D0
                 !
+                IF (setup%loptical) CALL main%optical%depsilon%device_sync_host()
+                !
                 ! if dielectric embedding, calcultes dielectric contribution
                 IF (setup%loptical) &
                     CALL main%optical%dv_dboundary(main%velectrostatic, &
@@ -647,6 +667,8 @@ CONTAINS
                 SELECT TYPE (solvent => main%solvent)
                     !
                 TYPE IS (environ_boundary_electronic)
+                    CALL solvent%dscaled%device_sync_host()
+                    !
                     dvsoftcavity%of_r = dv_dboundary%of_r * solvent%dscaled%of_r
                     !
                 END SELECT

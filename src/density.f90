@@ -49,6 +49,7 @@ MODULE class_density
     PRIVATE
     !
     PUBLIC :: device_enter_array, device_delete_array, device_copyout_array
+    PUBLIC :: device_update_host_array, device_update_device_array
     !
     !------------------------------------------------------------------------------------
     !>
@@ -70,6 +71,8 @@ MODULE class_density
         ! each quantity in real-space is associated with its definition domain
         !
         REAL(DP), ALLOCATABLE :: of_r(:)
+        LOGICAL :: host_stale = .FALSE.
+        ! the device holds newer values than of_r (see device_mark_stale)
         ! the quantity in real-space, local to each processor
         !
         !--------------------------------------------------------------------------------
@@ -98,6 +101,8 @@ MODULE class_density
         PROCEDURE :: device_copyout => device_copyout_environ_density
         PROCEDURE :: device_update_host => device_update_host_environ_density
         PROCEDURE :: device_update_device => device_update_device_environ_density
+        PROCEDURE :: device_mark_stale => device_mark_stale_environ_density
+        PROCEDURE :: device_sync_host => device_sync_host_environ_density
         !
         PROCEDURE :: dipole_of_origin
         PROCEDURE :: quadrupole_of_origin
@@ -551,6 +556,49 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE device_update_device_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Records that of_r was written on the device, where it stays, and that its
+    !! host values are out of date. Code that reads of_r on the host must call
+    !! device_sync_host first; kernels that find it on the device need nothing.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_mark_stale_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        this%host_stale = .TRUE.
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_mark_stale_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Copies the device values of of_r to the host if they are newer (see
+    !! device_mark_stale); of_r stays on the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_sync_host_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. this%host_stale) RETURN
+        !
+        CALL device_update_host_array(SIZE(this%of_r), this%of_r)
+        !
+        this%host_stale = .FALSE.
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_sync_host_environ_density
     !------------------------------------------------------------------------------------
     !>
     !! Plain-array workers of the device methods

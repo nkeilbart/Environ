@@ -207,15 +207,61 @@ about the model, not about this port.
 The array `x` is now set to zero when it is allocated. Its elements for the points
 that are not physical, or not owned by the process, were never assigned before.
 
-## Kernels that stay on the host
+## Fields kept on the device
+
+The G-vectors, their squared moduli and the correction to the Coulomb kernel are
+placed on the device when they are generated and stay there
+(`cell_device_keep`/`refresh`/`release` in `src/cell.f90`). Before that the Poisson
+kernel copied two of them at every call, which was 53 to 78 percent of everything
+Environ uploaded.
+
+The fields of the electronic (SCCS) boundary, and the fields of a dielectric built on
+such a boundary, also stay on the device from one SCF step to the next:
+
+- `boundary_of_density` builds the boundary on the device and no longer copies it
+  back. It sets `fields_on_device` and marks each field as out of date on the host
+  (`device_mark_stale`, the flag `host_stale` of `environ_density` and
+  `environ_gradient`).
+- `dielectric_of_boundary` then runs its kernels on the device from those fields and
+  keeps its own results there in the same way; `dielectric_of_potential` computes the
+  gradient of the potential on the device and only brings back the polarization
+  charge and the boundary term.
+- Host code that reads one of these fields first calls `device_sync_host` on it, which
+  copies it from the device only if it is out of date; `boundary%sync_host` and
+  `dielectric%sync_host` do it for all the fields of the object. Only what is read on
+  the host is copied, once per update.
+
+**Rule for new code:** anything that reads `of_r` of a field of the boundary
+(`scaled`, `dscaled`, `d2scaled`, `gradient`, `laplacian`, `dsurface`) or of the
+dielectric (`epsilon`, `depsilon`, `gradlog`, `gradient`, `factsqrt`) on the host must
+sync it first. Nothing fails if it does not: it reads the values of an earlier step.
+To find such a place, add to `device_mark_stale` of both types, under
+`#if defined(_OPENACC)`, a statement that sets `of_r` to NaN
+(`ieee_value(1.D0, ieee_quiet_nan)`), build the GPU binary and run the test suites: a
+missed sync then gives NaN instead of plausible numbers. This was done for this change
+and no output contained a NaN.
+
+Boundaries that are built on the host side (soft spheres, system, solvent-aware) are
+not affected: their fields are current on the host and the flags stay unset. When
+whole fields are printed (`verbose >= 3`) the electronic boundary is copied back after
+each update as before, and the dielectric is then built on the host.
+
+On the 32-water grid (108x108x160) this keeps about 20 arrays of the size of the grid
+on the device, roughly 300 MB.
+
+Building the dielectric on the device changes its fields at rounding level (2e-15
+relative, see below), because `EXP` and `LOG` are those of the device. Total energies
+of the test suites move by 1e-7 Ry or less, except three runs with a slab or external
+charges that move by 1.4e-7, 1.0e-6 and 2.8e-6 Ry.
+
+## Where the kernels of the dielectric run
 
 `dielectric_of_boundary` (`src/dielectric.f90`) is written as plain-array kernels
-without work arrays, but they are ordinary loops also in an OpenACC build. The fields
-of the boundary that they read and the fields of the dielectric that they write are
-kept on the host, and copying them to the device and back at every call costs more
-than the loops: for 32 water molecules (96 atoms) on a 108x108x160 grid, 19 ms per call
-offloaded against 9 ms on the host (32 ms before the kernels). They can be offloaded
-when those fields are kept on the device between calls.
+without work arrays. They run on the device when the boundary keeps its fields there,
+and as ordinary loops otherwise: when the fields live on the host, copying them to the
+device and back at every call costs more than the loops. For 32 water molecules (96 atoms) on a
+108x108x160 grid: 19 ms per call offloaded with copies, 9 ms as host loops, 32 ms
+before the kernels.
 
 The same holds for the kernels that update the derivatives of the solvent-aware
 interface (`sa_*_kernel` in `src/boundary.f90`): against the original statements, in

@@ -197,6 +197,20 @@ CONTAINS
         !
         v%of_r = 0.D0
         !
+        !--------------------------------------------------------------------------------
+        ! The solvers read fields of the dielectric on the host
+        !
+        IF (this%preconditioner == 'sqrt') THEN
+            !
+            CALL charges%dielectric%epsilon%device_sync_host()
+            !
+            IF (charges%dielectric%need_factsqrt) &
+                CALL charges%dielectric%factsqrt%device_sync_host()
+            !
+        ELSE
+            CALL charges%dielectric%sync_host()
+        END IF
+        !
         IF (this%auxiliary == 'none') THEN
             !
             SELECT CASE (this%preconditioner) ! #TODO none and left need work
@@ -259,6 +273,19 @@ CONTAINS
         !
         v%of_r = 0.D0
         !
+        !--------------------------------------------------------------------------------
+        ! The solvers read fields of the dielectric on the host
+        !
+        IF (this%preconditioner == 'sqrt') THEN
+            !
+            CALL dielectric%epsilon%device_sync_host()
+            !
+            IF (dielectric%need_factsqrt) CALL dielectric%factsqrt%device_sync_host()
+            !
+        ELSE
+            CALL dielectric%sync_host()
+        END IF
+        !
         IF (this%auxiliary == 'none') THEN
             !
             SELECT CASE (this%preconditioner) ! #TODO none and left need work
@@ -311,6 +338,9 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
+        !
+        IF (ASSOCIATED(charges%dielectric)) CALL charges%dielectric%sync_host()
+        ! the solver reads fields of the dielectric on the host
         !
         CALL local_screening%init(v%cell)
         !
@@ -396,6 +426,9 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
+        !
+        IF (PRESENT(dielectric)) CALL dielectric%sync_host()
+        ! the solver reads fields of the dielectric on the host
         !
         CALL local_screening%init(v%cell)
         !
