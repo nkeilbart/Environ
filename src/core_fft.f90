@@ -175,6 +175,12 @@ CONTAINS
         END IF
         !
         !--------------------------------------------------------------------------------
+        ! The correction to the kernel only changes with the cell: keep a copy on the
+        ! device for the Poisson kernels (nothing is done without OpenACC)
+        !
+        CALL cell_device_keep(SIZE(this%correction), this%correction)
+        !
+        !--------------------------------------------------------------------------------
     END SUBROUTINE init_core_fft
     !------------------------------------------------------------------------------------
     !>
@@ -193,7 +199,13 @@ CONTAINS
         !
         this%cell => cell
         !
-        IF (this%use_internal_pbc_corr) CALL this%update_mt_correction()
+        IF (this%use_internal_pbc_corr) THEN
+            !
+            CALL this%update_mt_correction()
+            !
+            CALL cell_device_refresh(SIZE(this%correction), this%correction)
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE update_core_fft_cell
@@ -217,6 +229,8 @@ CONTAINS
         IF (.NOT. ALLOCATED(this%correction)) CALL io%destroy_error(routine)
         !
         !--------------------------------------------------------------------------------
+        !
+        CALL cell_device_release(SIZE(this%correction), this%correction)
         !
         DEALLOCATE (this%correction)
         !
