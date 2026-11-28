@@ -207,6 +207,22 @@ about the model, not about this port.
 The array `x` is now set to zero when it is allocated. Its elements for the points
 that are not physical, or not owned by the process, were never assigned before.
 
+## Kernels that stay on the host
+
+`dielectric_of_boundary` (`src/dielectric.f90`) is written as plain-array kernels
+without work arrays, but they are ordinary loops also in an OpenACC build. The fields
+of the boundary that they read and the fields of the dielectric that they write are
+kept on the host, and copying them to the device and back at every call costs more
+than the loops: for 32 water molecules (96 atoms) on a 108x108x160 grid, 19 ms per call
+offloaded against 9 ms on the host (32 ms before the kernels). They can be offloaded
+when those fields are kept on the device between calls.
+
+Against the original whole-array expressions, in the same run, every element of every
+field (42 runs of the test suites with a dielectric, uniform and with regions, both
+kinds of boundary): within 1e-15 relative with gfortran and 2e-15 with nvfortran. The
+loops evaluate the same expressions point by point, which lets the compiler combine
+operations that were in separate array statements.
+
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by
