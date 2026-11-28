@@ -270,6 +270,21 @@ relative, see below), because `EXP` and `LOG` are those of the device. Total ene
 of the test suites move by 1e-7 Ry or less, except three runs with a slab or external
 charges that move by 1.4e-7, 1.0e-6 and 2.8e-6 Ry.
 
+### The potential and the charges between the solver and `of_potential`
+
+With a dielectric, `calc_venviron` sets `velectrostatic%device_keep` and places the
+charge density on the device before the solve. The sqrt-preconditioned solvers then
+leave the potential on the device (`device_leave`: the values are copied to the host,
+the copy on the device stays, flag `device_kept`), and `of_potential` finds both
+there. `calc_venviron` removes them again right after `of_potential`
+(`device_release`), so nothing outlives the step.
+
+Here host and device hold the same values, unlike the fields above: the copy on the
+device is only valid while the host array is not written. Code that changes the
+potential on the host after a solver returned it must call `device_release` first, as
+`calc_velectrostatic` does for the nested solvers. To switch this off, remove the
+assignment to `device_keep` in `calc_venviron` (`src/calculator.f90`).
+
 ## Where the kernels of the dielectric run
 
 `dielectric_of_boundary` (`src/dielectric.f90`) is written as plain-array kernels

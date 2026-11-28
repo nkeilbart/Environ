@@ -73,6 +73,11 @@ MODULE class_density
         REAL(DP), ALLOCATABLE :: of_r(:)
         LOGICAL :: host_stale = .FALSE.
         ! the device holds newer values than of_r (see device_mark_stale)
+        LOGICAL :: device_keep = .FALSE.
+        ! request to the routine that computes of_r on the device to leave it there
+        LOGICAL :: device_kept = .FALSE.
+        ! of_r was left on the device, with the same values as on the host, until
+        ! device_release is called (see device_leave)
         ! the quantity in real-space, local to each processor
         !
         !--------------------------------------------------------------------------------
@@ -103,6 +108,8 @@ MODULE class_density
         PROCEDURE :: device_update_device => device_update_device_environ_density
         PROCEDURE :: device_mark_stale => device_mark_stale_environ_density
         PROCEDURE :: device_sync_host => device_sync_host_environ_density
+        PROCEDURE :: device_leave => device_leave_environ_density
+        PROCEDURE :: device_release => device_release_environ_density
         !
         PROCEDURE :: dipole_of_origin
         PROCEDURE :: quadrupole_of_origin
@@ -208,6 +215,8 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         NULLIFY (this%cell)
+        !
+        CALL this%device_release()
         !
         DEALLOCATE (this%of_r)
         !
@@ -599,6 +608,54 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE device_sync_host_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! For a routine that computed of_r on the device: copies the values to the host
+    !! and leaves of_r on the device, where the next kernels find it. The copy on the
+    !! device is only valid as long as of_r is not changed on the host, and whoever
+    !! asked for it (device_keep) removes it with device_release. Without OpenACC this
+    !! does nothing.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_leave_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+#if defined(_OPENACC)
+        CALL device_update_host_array(SIZE(this%of_r), this%of_r)
+        !
+        this%device_kept = .TRUE.
+#endif
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_leave_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Removes from the device a copy of of_r that was left there (see device_leave)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_release_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. this%device_kept) RETURN
+        !
+        CALL device_delete_array(SIZE(this%of_r), this%of_r)
+        !
+        this%device_kept = .FALSE.
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_release_environ_density
     !------------------------------------------------------------------------------------
     !>
     !! Plain-array workers of the device methods

@@ -206,6 +206,8 @@ CONTAINS
         !
         CALL env_start_clock(routine)
         !
+        CALL v%device_release() ! a copy left on the device by the previous call
+        !
         v%of_r = 0.D0
         !
         !--------------------------------------------------------------------------------
@@ -248,6 +250,18 @@ CONTAINS
             !
         CASE DEFAULT
             CALL io%error(routine, "Unexpected 'problem'", 1)
+            !
+        END SELECT
+        !
+        !--------------------------------------------------------------------------------
+        ! The sqrt-preconditioned solvers leave the potential on the device when asked
+        ! to (v%device_keep), after their last change to it. The nested solvers change
+        ! on the host what an inner solver returned: no copy is kept for them.
+        !
+        SELECT CASE (this%problem)
+            !
+        CASE ('pb', 'modpb')
+            CALL v%device_release()
             !
         END SELECT
         !

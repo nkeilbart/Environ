@@ -951,9 +951,14 @@ CONTAINS
             END DO
             !
             !----------------------------------------------------------------------------
-            ! Bring the solution back to the host and release the device copies
+            ! Bring the solution back to the host and release the device copies. The
+            ! potential stays on the device as well if the caller asked for it.
             !
-            CALL v%device_copyout()
+            IF (v%device_keep) THEN
+                CALL v%device_leave()
+            ELSE
+                CALL v%device_copyout()
+            END IF
             !
             CALL r%device_delete()
             !
@@ -976,6 +981,8 @@ CONTAINS
                 shift = -v%integrate() / cell%omega
             !
             v%of_r = v%of_r + shift
+            !
+            IF (v%device_kept .AND. shift /= 0.D0) CALL pcg_shift(nnr, shift, v%of_r)
             !
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1109) delta_en, i
             !
@@ -1547,9 +1554,14 @@ CONTAINS
             END DO
             !
             !----------------------------------------------------------------------------
-            ! Bring the solution back to the host and release the device copies
+            ! Bring the solution back to the host and release the device copies. The
+            ! potential stays on the device as well if the caller asked for it.
             !
-            CALL v%device_copyout()
+            IF (v%device_keep) THEN
+                CALL v%device_leave()
+            ELSE
+                CALL v%device_copyout()
+            END IF
             CALL r%device_delete()
             CALL z%device_delete()
             CALL p%device_delete()
@@ -1570,6 +1582,8 @@ CONTAINS
                 shift = -v%integrate() / cell%omega
             !
             v%of_r = v%of_r + shift
+            !
+            IF (v%device_kept .AND. shift /= 0.D0) CALL pcg_shift(nnr, shift, v%of_r)
             !
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1309) delta_en, i
             !
@@ -1704,6 +1718,31 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE pcg_zero
+    !------------------------------------------------------------------------------------
+    !>
+    !! a = a + shift, for a potential that was left on the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_shift(n, shift, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: shift
+        REAL(DP), INTENT(INOUT) :: a(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop present(a)
+        DO i = 1, n
+            a(i) = a(i) + shift
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_shift
     !------------------------------------------------------------------------------------
     !>
     !! a = 1 / sqrt(eps)

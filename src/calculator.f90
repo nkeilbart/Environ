@@ -100,7 +100,7 @@ CONTAINS
         TYPE(environ_density) :: aux
         TYPE(environ_density) :: de_dboundary
         TYPE(environ_density) :: dedielectric
-        LOGICAL :: ldedielectric
+        LOGICAL :: ldedielectric, lcharges
         !
         TYPE(environ_main), POINTER :: main
         TYPE(environ_setup), POINTER :: setup
@@ -170,6 +170,21 @@ CONTAINS
             !
             CALL write_cube(main%vreference, main%system_ions)
             !
+            !----------------------------------------------------------------------------
+            ! With a dielectric, of_potential below takes the gradient of the potential
+            ! and reads the charges on the device: the solver is asked to leave the
+            ! potential there, and the charges are placed there for the solver and for
+            ! of_potential (with an electrolyte of_potential works on another density).
+            ! Neither is changed on the host before both are removed again below.
+            !
+            main%velectrostatic%device_keep = &
+                main%environment_charges%include_dielectric
+            !
+            lcharges = main%environment_charges%include_dielectric .AND. &
+                       .NOT. main%environment_charges%include_electrolyte
+            !
+            IF (lcharges) CALL main%environment_charges%density%device_enter(.TRUE.)
+            !
             CALL setup%outer%calc_v(main%environment_charges, main%velectrostatic)
             !
             ! IF (this%setup%lexternals) CALL this%environment_charges%update()
@@ -203,6 +218,10 @@ CONTAINS
             ELSE
                 CALL main%environment_charges%of_potential(main%velectrostatic)
             END IF
+            !
+            IF (lcharges) CALL main%environment_charges%density%device_delete()
+            !
+            CALL main%velectrostatic%device_release()
             !
             CALL main%environment_charges%printout()
             !
