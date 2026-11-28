@@ -217,6 +217,10 @@ than the loops: for 32 water molecules (96 atoms) on a 108x108x160 grid, 19 ms p
 offloaded against 9 ms on the host (32 ms before the kernels). They can be offloaded
 when those fields are kept on the device between calls.
 
+The same holds for the kernels that update the derivatives of the solvent-aware
+interface (`sa_*_kernel` in `src/boundary.f90`): against the original statements, in
+the same run, identical with gfortran and within 1e-16 relative with nvfortran.
+
 Against the original whole-array expressions, in the same run, every element of every
 field (42 runs of the test suites with a dielectric, uniform and with regions, both
 kinds of boundary): within 1e-15 relative with gfortran and 2e-15 with nvfortran. The

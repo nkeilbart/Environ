@@ -1046,63 +1046,10 @@ CONTAINS
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad_out
         !
-        INTEGER :: i
-        !
-        TYPE(environ_density) :: local
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
-        !
         !--------------------------------------------------------------------------------
         !
-        CALL local%init(f%cell)
-        !
-        DO i = 1, 3
-            local%of_r = grad%of_r(i, :)
-            !
-            CALL this%calc_convolution_density(f, local, local)
-            !
-            grad_out%of_r(i, :) = local%of_r
-        END DO
-        !
-        CALL local%destroy()
-        !
-        ! #TODO check for performance
-        !
-        ! ASSOCIATE (dfft => this%cell%dfft, &
-        !            nnr => this%cell%dfft%nnr, &
-        !            nl => this%cell%dfft%nl)
-        !     !
-        !     !----------------------------------------------------------------------------
-        !     ! Bring fa and fb to reciprocal space
-        !     !
-        !     ALLOCATE (auxr(nnr))
-        !     auxr = CMPLX(f%of_r, 0.D0, kind=DP)
-        !     !
-        !     CALL env_fwfft('Rho', auxr, dfft)
-        !     !
-        !     ALLOCATE (auxg(nnr))
-        !     !
-        !     DO i = 1, 3
-        !         auxg = CMPLX(grad%of_r(i, :), 0.D0, kind=DP)
-        !         !
-        !         CALL env_fwfft('Rho', auxg, dfft)
-        !         !
-        !         !------------------------------------------------------------------------
-        !         ! Multiply fa(g)*fb(g)
-        !         !
-        !         auxg(nl) = auxg(nl) * auxr(nl)
-        !         !
-        !         IF (dfft%lgamma) &
-        !             auxg(dfft%nlm) = CMPLX(REAL(auxg(nl)), -AIMAG(auxg(nl)), kind=DP)
-        !         !
-        !         !------------------------------------------------------------------------
-        !         ! Brings convolution back to real space
-        !         !
-        !         CALL env_invfft('Rho', auxg, dfft)
-        !         !
-        !         grad_out%of_r(i, :) = REAL(auxg) * this%cell%omega
-        !     END DO
-        !     !
-        ! END ASSOCIATE
+        CALL calc_convolutions_fft(this%cell%dfft, this%cell%omega, 3, f%of_r, grad%of_r, &
+                                   grad_out%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_convolution_gradient
@@ -1121,73 +1068,10 @@ CONTAINS
         !
         TYPE(environ_hessian), INTENT(INOUT) :: hess_out
         !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
-        !
-        INTEGER :: i, j
-        !
-        TYPE(environ_density) :: local
-        !
         !--------------------------------------------------------------------------------
         !
-        CALL local%init(f%cell)
-        !
-        DO i = 1, 3
-            !
-            DO j = 1, 3
-                local%of_r = hess%of_r(i, j, :)
-                !
-                CALL this%calc_convolution_density(f, local, local)
-                !
-                hess_out%of_r(i, j, :) = local%of_r
-            END DO
-            !
-        END DO
-        !
-        CALL local%destroy()
-        !
-        ! #TODO check for performance
-        !
-        ! ASSOCIATE (dfft => this%cell%dfft, &
-        !            nnr => this%cell%dfft%nnr, &
-        !            nl => this%cell%dfft%nl)
-        !     !
-        !     !----------------------------------------------------------------------------
-        !     ! Bring fa and fb to reciprocal space
-        !     !
-        !     ALLOCATE (auxr(nnr))
-        !     auxr = CMPLX(f%of_r, 0.D0, kind=DP)
-        !     !
-        !     CALL env_fwfft('Rho', auxr, dfft)
-        !     !
-        !     ALLOCATE (auxg(nnr))
-        !     !
-        !     DO i = 1, 3
-        !         !
-        !         DO j = 1, 3
-        !             auxg = CMPLX(hess%of_r(i, j, :), 0.D0, kind=DP)
-        !             !
-        !             CALL env_fwfft('Rho', auxg, dfft)
-        !             !
-        !             !--------------------------------------------------------------------
-        !             ! Multiply fa(g)*fb(g)
-        !             !
-        !             auxg(nl) = auxg(nl) * auxr(nl)
-        !             !
-        !             IF (dfft%lgamma) &
-        !                 auxg(dfft%nlm) = &
-        !                 CMPLX(REAL(auxg(nl)), -AIMAG(auxg(nl)), kind=DP)
-        !             !
-        !             !--------------------------------------------------------------------
-        !             ! Brings convolution back to real space
-        !             !
-        !             CALL env_invfft('Rho', auxg, dfft)
-        !             !
-        !             hess_out%of_r(i, j, :) = REAL(auxg) * this%cell%omega
-        !         END DO
-        !         !
-        !     END DO
-        !     !
-        ! END ASSOCIATE
+        CALL calc_convolutions_fft(this%cell%dfft, this%cell%omega, 9, f%of_r, hess%of_r, &
+                                   hess_out%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_convolution_hessian
@@ -1345,6 +1229,111 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_convolution_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Convolution of f1 with each of the nc components of f2 (the three components of
+    !! a gradient, the nine of a hessian): the same operations as nc calls of
+    !! calc_convolution_fft, with f1 brought to reciprocal space once and the
+    !! components exchanged with the device together
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_convolutions_fft(dfft, omega, nc, f1, f2, fout)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: omega
+        INTEGER, INTENT(IN) :: nc
+        REAL(DP), INTENT(IN) :: f1(dfft%nnr), f2(nc, dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: fout(nc, dfft%nnr)
+        !
+        INTEGER :: ic, n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:), aux1(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(nnr), aux1(ngm))
+        !
+        !$acc data create(auxr, auxg, aux1) copyin(f2) copyout(fout)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring f1 to reciprocal space and keep it on the G-vectors
+        !
+        !$acc parallel loop copyin(f1)
+        DO n = 1, nnr
+            auxg(n) = CMPLX(f1(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxg)
+        CALL env_fwfft('Rho', auxg, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop present(dfft, dfft%nl)
+        DO n = 1, ngm
+            aux1(n) = auxg(dfft%nl(n))
+        END DO
+        !
+        DO ic = 1, nc
+            !
+            !----------------------------------------------------------------------------
+            ! Bring the component of f2 to reciprocal space
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                auxr(n) = CMPLX(f2(ic, n), 0.0_DP, kind=DP)
+            END DO
+            !
+            !$acc host_data use_device(auxr)
+            CALL env_fwfft('Rho', auxr, dfft)
+            !$acc end host_data
+            !
+            !----------------------------------------------------------------------------
+            ! Multiply f1(g)*f2(g) on the G-vectors, leaving the rest of the grid at zero
+            !
+            IF (dfft%lgamma) THEN
+                !
+                !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+                DO n = 1, ngm
+                    auxr(dfft%nl(n)) = aux1(n) * auxr(dfft%nl(n))
+                    auxr(dfft%nlm(n)) = CONJG(auxr(dfft%nl(n)))
+                END DO
+                !
+            ELSE
+                !
+                !$acc parallel loop present(dfft, dfft%nl)
+                DO n = 1, ngm
+                    auxr(dfft%nl(n)) = aux1(n) * auxr(dfft%nl(n))
+                END DO
+                !
+            END IF
+            !
+            CALL calc_keep_gvectors(dfft, auxr, auxg)
+            !
+            !----------------------------------------------------------------------------
+            ! Brings convolution back to real space
+            !
+            !$acc host_data use_device(auxg)
+            CALL env_invfft('Rho', auxg, dfft)
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                fout(ic, n) = REAL(auxg(n), kind=DP) * omega
+            END DO
+            !
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg, aux1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_convolutions_fft
     !------------------------------------------------------------------------------------
     !>
     !! Copies the G-vector components of a (and, with the Gamma trick, of -G) into b
