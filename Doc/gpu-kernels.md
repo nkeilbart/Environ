@@ -176,6 +176,14 @@ only one the correction uses. The last-digit difference of the gradient is prese
 on both builds and was not traced further; the arithmetic is the same, and the
 multiplication and the addition that were in separate loops are now in one.
 
+The Gouy-Chapman-Stern correction (`gcs_*_kernel`) is built on the parabolic one and
+reads the same stored displacements. Against the original routines, in the same run
+(the two runs of `tests/pw_gcs` and the same two with `electrolyte_linearized`
+switched): potential within 1e-16 relative on the CPU (identical in all but one
+call) and 4e-16 on the GPU; gradient within 1e-17 on the CPU and 2e-19 on the GPU.
+On the device the average of the potential beyond the boundary with the electrolyte
+is a sum in a different order, and `EXP` and `LOG` are those of the device.
+
 The array `x` is now set to zero when it is allocated. Its elements for the points
 that are not physical, or not owned by the process, were never assigned before.
 

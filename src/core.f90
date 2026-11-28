@@ -108,6 +108,7 @@ MODULE class_core
         PROCEDURE :: calc_fperiodic
         !
         PROCEDURE :: calc_vgcs
+        PROCEDURE :: calc_vgcs_add
         PROCEDURE :: calc_grad_vgcs
         !
         PROCEDURE :: calc_vms
@@ -626,6 +627,29 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_vgcs
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vgcs_add(this, electrolyte, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_electrolyte_base), INTENT(IN) :: electrolyte
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vgcs_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vgcs_add
     !------------------------------------------------------------------------------------
     !>
     !!

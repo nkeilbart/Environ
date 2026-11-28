@@ -273,6 +273,27 @@ CONTAINS
         END IF
         !
         !--------------------------------------------------------------------------------
+        ! The same holds for the Gouy-Chapman-Stern correction, which also reads the
+        ! potential it corrects
+        !
+        IF (this%corrections_method == 'gcs') THEN
+            !
+            IF (.NOT. PRESENT(electrolyte)) &
+                CALL io%error(routine, "Missing electrolyte for the gcs correction", 1)
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vgcs_add(electrolyte%base, charge, dipole, &
+                                                      quadrupole, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
         ! Using a local variable for the potential because the routine may be
         ! called with the same argument for charges and potential
         !
@@ -491,7 +512,7 @@ CONTAINS
     !>
     !! True if the direct solver applies a correction that works on the host, so that
     !! a caller that keeps its fields on the device has to synchronize them around
-    !! the solver. The parabolic correction works where the fields are.
+    !! the solver. The parabolic and gcs corrections work where the fields are.
     !!
     !------------------------------------------------------------------------------------
     LOGICAL FUNCTION host_corrections(this)
@@ -504,7 +525,8 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         host_corrections = this%cores%has_corrections .AND. &
-                           this%corrections_method /= 'parabolic'
+                           this%corrections_method /= 'parabolic' .AND. &
+                           this%corrections_method /= 'gcs'
         !
         !--------------------------------------------------------------------------------
     END FUNCTION host_corrections
