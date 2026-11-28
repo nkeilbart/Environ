@@ -1614,6 +1614,298 @@ CONTAINS
     END SUBROUTINE calc_grad_poisson_fft
     !------------------------------------------------------------------------------------
     !>
+    !! Gradient of the Hartree potential of rho, as grad_v_h_of_rho_r computes it: the
+    !! same as calc_grad_poisson_fft but for the factor of the correction to the
+    !! kernel (tpi2 instead of pi). The -G components are always set from the +G ones
+    !! (gamma-point grids only).
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_grad_v_h_fft(dfft, g, gg, correction, gstart, rho, gv)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: correction(dfft%ngm)
+        INTEGER, INTENT(IN) :: gstart ! index of the first G-vector with G /= 0
+        REAL(DP), INTENT(IN) :: rho(dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: gv(3, dfft%nnr)
+        !
+        INTEGER :: i, n, nnr, ngm
+        COMPLEX(DP) :: z
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(ngm))
+        !
+        !$acc data copyin(g, gg, correction) create(auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring rho to G space
+        !
+        !$acc parallel loop copyin(rho)
+        DO n = 1, nnr
+            auxr(n) = CMPLX(rho(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_fwfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop present(dfft, dfft%nl)
+        DO n = 1, ngm
+            auxg(n) = auxr(dfft%nl(n))
+        END DO
+        !
+        !$acc data copyout(gv)
+        !
+        !--------------------------------------------------------------------------------
+        ! Compute gradient of potential in G space one direction at a time.
+        ! The factor e2*fpi/2\pi comes from the missing prefactor of V = e2 * fpi
+        ! divided by the 2\pi factor missing in G
+        !
+        DO i = 1, 3
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                auxr(n) = (0.0_DP, 0.0_DP)
+            END DO
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm) private(z)
+            DO n = gstart, ngm
+                !
+                z = g(i, n) * (1.D0 / gg(n) + correction(n) * tpi2) * &
+                    CMPLX(-AIMAG(auxg(n)), REAL(auxg(n), kind=DP), kind=DP)
+                !
+                z = z * e2 * fpi / tpi
+                auxr(dfft%nl(n)) = z
+                auxr(dfft%nlm(n)) = CONJG(z)
+            END DO
+            !
+            !$acc host_data use_device(auxr)
+            CALL env_invfft('Rho', auxr, dfft) ! bring back to R-space
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                gv(i, n) = REAL(auxr(n), kind=DP)
+            END DO
+            !
+        END DO
+        !
+        !$acc end data
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_grad_v_h_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Hessian of the Hartree potential of rho, as hess_v_h_of_rho_r computes it. The
+    !! six independent components are transformed and the other three copied from
+    !! them: g(i) * g(j) is the same number as g(j) * g(i).
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_hess_v_h_fft(dfft, g, gg, correction, gstart, rho, hv)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: correction(dfft%ngm)
+        INTEGER, INTENT(IN) :: gstart ! index of the first G-vector with G /= 0
+        REAL(DP), INTENT(IN) :: rho(dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: hv(3, 3, dfft%nnr)
+        !
+        INTEGER :: i, j, n, nnr, ngm
+        COMPLEX(DP) :: z
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(ngm))
+        !
+        !$acc data copyin(g, gg, correction) create(auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring rho to G space
+        !
+        !$acc parallel loop copyin(rho)
+        DO n = 1, nnr
+            auxr(n) = CMPLX(rho(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_fwfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop present(dfft, dfft%nl)
+        DO n = 1, ngm
+            auxg(n) = auxr(dfft%nl(n))
+        END DO
+        !
+        !$acc data copyout(hv)
+        !
+        !--------------------------------------------------------------------------------
+        ! Compute the hessian of the potential in G space one component at a time.
+        ! The factor e2*fpi comes from the missing prefactor of V = e2 * fpi
+        !
+        DO i = 1, 3
+            !
+            DO j = i, 3
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    auxr(n) = (0.0_DP, 0.0_DP)
+                END DO
+                !
+                !$acc parallel loop present(dfft, dfft%nl, dfft%nlm) private(z)
+                DO n = gstart, ngm
+                    !
+                    z = g(i, n) * g(j, n) * &
+                        (1.D0 / gg(n) + correction(n) * tpi2) * auxg(n)
+                    !
+                    z = z * e2 * fpi
+                    auxr(dfft%nl(n)) = z
+                    auxr(dfft%nlm(n)) = CONJG(z)
+                END DO
+                !
+                !$acc host_data use_device(auxr)
+                CALL env_invfft('Rho', auxr, dfft) ! bring back to R-space
+                !$acc end host_data
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    hv(i, j, n) = REAL(auxr(n), kind=DP)
+                    hv(j, i, n) = hv(i, j, n)
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !$acc end data
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_hess_v_h_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Field of the gradient of a density, as field_of_grad_rho computes it: the sum
+    !! over the three directions of the derivative of the Hartree potential of that
+    !! component of the gradient
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_field_of_grad_rho_fft(dfft, g, gg, correction, gstart, grad_rho, &
+                                          field)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: correction(dfft%ngm)
+        INTEGER, INTENT(IN) :: gstart ! index of the first G-vector with G /= 0
+        REAL(DP), INTENT(IN) :: grad_rho(3, dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: field(dfft%nnr)
+        !
+        INTEGER :: i, n, nnr, ngm
+        COMPLEX(DP) :: z
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxe(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxe(ngm))
+        !
+        !$acc data copyin(g, gg, correction, grad_rho) create(auxr, auxe) copyout(field)
+        !
+        !$acc parallel loop
+        DO n = 1, ngm
+            auxe(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring each component of the gradient to G space and add its term. The
+        ! factor 2*e2 comes from the missing prefactor of V = e2 * 4pi divided by the
+        ! 2pi factor missing in G
+        !
+        DO i = 1, 3
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                auxr(n) = CMPLX(grad_rho(i, n), 0.0_DP, kind=DP)
+            END DO
+            !
+            !$acc host_data use_device(auxr)
+            CALL env_fwfft('Rho', auxr, dfft)
+            !$acc end host_data
+            !
+            !$acc parallel loop present(dfft, dfft%nl) private(z)
+            DO n = gstart, ngm
+                !
+                z = auxr(dfft%nl(n))
+                !
+                z = g(i, n) * (1.D0 / gg(n) + correction(n) * pi) * &
+                    CMPLX(-AIMAG(z), REAL(z, kind=DP), kind=DP)
+                !
+                z = z * 2.D0 * e2
+                auxe(n) = auxe(n) + z
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring back to R-space
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            auxr(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+        DO n = gstart, ngm
+            auxr(dfft%nl(n)) = auxe(n)
+            auxr(dfft%nlm(n)) = CONJG(auxe(n))
+        END DO
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_invfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            field(n) = REAL(auxr(n), kind=DP)
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxe)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_field_of_grad_rho_fft
+    !------------------------------------------------------------------------------------
+    !>
     !! Compute the force in G-space using a Gaussian-smeared ion description
     !!
     !! @ param nat   : number of ions
@@ -1743,65 +2035,14 @@ CONTAINS
         !
         REAL(DP), INTENT(OUT) :: grad_v(3, nnr)
         !
-        INTEGER :: i, j
-        LOGICAL :: gamma_only = .TRUE.
-        !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
-        !
         CHARACTER(LEN=80) :: routine = 'grad_v_h_of_rho_r'
         !
         !--------------------------------------------------------------------------------
         !
         IF (nnr /= this%cell%nnr) CALL io%error(routine, "Mismatch in FFT domain", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nl => this%cell%dfft%nl, &
-                   g => this%cell%g, &
-                   gg => this%cell%gg)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring rho to G space
-            !
-            ALLOCATE (auxr(nnr))
-            auxr = CMPLX(rho, KIND=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            !----------------------------------------------------------------------------
-            ! Compute total potential in G space
-            !
-            ALLOCATE (auxg(nnr))
-            !
-            DO i = 1, 3
-                auxg = (0.0_DP, 0.0_DP)
-                !
-                DO j = this%cell%gstart, dfft%ngm
-                    !
-                    auxg(nl(j)) = &
-                        g(i, j) * (1.D0 / gg(j) + this%correction(j) * tpi2) * &
-                        CMPLX(-AIMAG(auxr(nl(j))), REAL(auxr(nl(j))), kind=DP)
-                    !
-                END DO
-                !
-                auxg = auxg * e2 * fpi / tpi
-                ! add the factor e2*fpi/2\pi coming from the missing prefactor of
-                ! V = e2 * fpi divided by the 2\pi factor missing in G
-                !
-                IF (gamma_only) THEN
-                    !
-                    auxg(dfft%nlm) = &
-                        CMPLX(REAL(auxg(nl)), -AIMAG(auxg(nl)), kind=DP)
-                    !
-                END IF
-                !
-                CALL env_invfft('Rho', auxg, dfft) ! bring back to R-space
-                !
-                grad_v(i, :) = REAL(auxg)
-            END DO
-            !
-        END ASSOCIATE
+        CALL calc_grad_v_h_fft(this%cell%dfft, this%cell%g, this%cell%gg, &
+                               this%correction, this%cell%gstart, rho, grad_v)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE grad_v_h_of_rho_r
@@ -1822,65 +2063,14 @@ CONTAINS
         !
         REAL(DP), INTENT(OUT) :: hess_v(3, 3, nnr)
         !
-        INTEGER :: i, j, k
-        LOGICAL :: gamma_only = .TRUE.
-        !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
-        !
         CHARACTER(LEN=80) :: routine = 'hess_v_h_of_rho_r'
         !
         !--------------------------------------------------------------------------------
         !
         IF (nnr /= this%cell%nnr) CALL io%error(routine, "Mismatch in FFT domain", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nl => this%cell%dfft%nl, &
-                   g => this%cell%g)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring rho to G space
-            !
-            ALLOCATE (auxr(nnr))
-            auxr = CMPLX(rho, KIND=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            !----------------------------------------------------------------------------
-            ! Compute total potential in G space
-            !
-            ALLOCATE (auxg(nnr))
-            !
-            DO i = 1, 3
-                !
-                DO j = 1, 3
-                    auxg = (0.0_DP, 0.0_DP)
-                    !
-                    DO k = this%cell%gstart, dfft%ngm
-                        !
-                        auxg(nl(k)) = &
-                            g(i, k) * g(j, k) * &
-                            (1.D0 / this%cell%gg(k) + this%correction(k) * tpi2) * &
-                            CMPLX(DBLE(auxr(nl(k))), AIMAG(auxr(nl(k))), kind=DP)
-                        !
-                    END DO
-                    !
-                    auxg = auxg * e2 * fpi
-                    ! add the factor e2*fpi coming from the missing prefactor of
-                    ! V = e2 * fpi
-                    !
-                    IF (gamma_only) &
-                        auxg(dfft%nlm) = CMPLX(DBLE(auxg(nl)), -AIMAG(auxg(nl)), kind=DP)
-                    !
-                    CALL env_invfft('Rho', auxg, dfft) ! bring back to R-space
-                    !
-                    hess_v(i, j, :) = REAL(auxg)
-                END DO
-                !
-            END DO
-            !
-        END ASSOCIATE
+        CALL calc_hess_v_h_fft(this%cell%dfft, this%cell%g, this%cell%gg, &
+                               this%correction, this%cell%gstart, rho, hess_v)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE hess_v_h_of_rho_r
@@ -1901,66 +2091,15 @@ CONTAINS
         !
         REAL(DP), INTENT(OUT) :: field(nnr)
         !
-        INTEGER :: i, j
-        LOGICAL :: gamma_only = .TRUE.
-        !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg, auxe
-        !
         CHARACTER(LEN=80) :: routine = 'field_of_grad_rho'
         !
         !--------------------------------------------------------------------------------
         !
         IF (nnr /= this%cell%nnr) CALL io%error(routine, "Mismatch in FFT domain", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nl => this%cell%dfft%nl)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring gradrho to G space
-            !
-            ALLOCATE (auxe(nnr))
-            auxe(:) = CMPLX(0.D0, 0.D0, KIND=DP)
-            !
-            ALLOCATE (auxr(nnr))
-            auxr(:) = CMPLX(0.D0, 0.D0, KIND=DP)
-            !
-            ALLOCATE (auxg(nnr))
-            !
-            DO i = 1, 3
-                auxg = CMPLX(grad_rho(i, :), KIND=DP)
-                !
-                CALL env_fwfft('Rho', auxg, dfft)
-                !
-                !------------------------------------------------------------------------
-                ! Compute total potential in G space
-                !
-                DO j = this%cell%gstart, dfft%ngm
-                    !
-                    auxr(nl(j)) = &
-                        this%cell%g(i, j) * &
-                        (1.D0 / this%cell%gg(j) + this%correction(j) * pi) * &
-                        CMPLX(-AIMAG(auxg(nl(j))), REAL(auxg(nl(j))), kind=DP)
-                    !
-                END DO
-                !
-                auxr = auxr * 2.D0 * e2
-                ! add the factor 2*e2 coming from the missing prefactor of
-                ! V = e2 * 4pi divided by the 2pi factor missing in G
-                !
-                auxe = auxe + auxr
-            END DO
-            !
-            IF (gamma_only) &
-                auxe(dfft%nlm) = CMPLX(REAL(auxe(nl)), -AIMAG(auxe(nl)), kind=DP)
-            !
-            CALL env_invfft('Rho', auxe, dfft)
-            ! bring back to R-space (\grad_ipol a)(r)
-            !
-            field = REAL(auxe)
-            !
-        END ASSOCIATE
+        CALL calc_field_of_grad_rho_fft(this%cell%dfft, this%cell%g, this%cell%gg, &
+                                        this%correction, this%cell%gstart, grad_rho, &
+                                        field)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE field_of_grad_rho
