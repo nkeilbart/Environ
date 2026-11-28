@@ -1219,7 +1219,8 @@ CONTAINS
         !
         TYPE(environ_density), POINTER :: eps, factsqrt
         !
-        INTEGER :: i
+        INTEGER :: i, nnr, ir_end
+        LOGICAL :: lcorrections, ldielectric
         REAL(DP) :: rznew, rzold, alpha, beta, pAp, delta_qm, delta_en, shift
         TYPE(environ_density) :: r, z, p, Ap, invsqrt
         !
@@ -1350,6 +1351,29 @@ CONTAINS
             END IF
             !
             !----------------------------------------------------------------------------
+            ! The iterations run on the device when compiled with OpenACC, as in
+            ! generalized_sqrt: the fields of the solver are placed there once, the
+            ! Poisson solver and the kernels below find them there. The corrections
+            ! of the direct solver work on the host, so z is synchronized around them.
+            !
+            nnr = cell%nnr
+            ir_end = cell%ir_end
+            lcorrections = this%direct%cores%has_corrections
+            ldielectric = PRESENT(dielectric)
+            !
+            CALL v%device_enter(.TRUE.)
+            CALL r%device_enter(.TRUE.)
+            CALL p%device_enter(.TRUE.)
+            CALL Ap%device_enter(.TRUE.)
+            CALL scr%device_enter(.TRUE.)
+            CALL z%device_enter(.FALSE.)
+            !
+            IF (ldielectric) THEN
+                CALL invsqrt%device_enter(.TRUE.)
+                CALL factsqrt%device_enter(.TRUE.)
+            END IF
+            !
+            !----------------------------------------------------------------------------
             ! Start gradient descent
             !
             DO i = 1, maxiter
@@ -1357,20 +1381,25 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Apply preconditioner to new state
                 !
-                IF (PRESENT(dielectric)) THEN
-                    z%of_r = r%of_r * invsqrt%of_r
-                    !
-                    CALL this%direct%poisson(z, z)
-                    !
-                    z%of_r = z%of_r * invsqrt%of_r
+                IF (ldielectric) THEN
+                    CALL pcg_multiply(nnr, r%of_r, invsqrt%of_r, z%of_r)
                 ELSE
-                    z%of_r = r%of_r
-                    !
-                    CALL this%direct%poisson(z, z)
-                    !
+                    CALL pcg_copy(nnr, r%of_r, z%of_r)
                 END IF
                 !
-                rznew = r%scalar_product(z)
+                IF (lcorrections) CALL z%device_update_host()
+                !
+                CALL this%direct%poisson(z, z)
+                !
+                IF (lcorrections) CALL z%device_update_device()
+                !
+                IF (ldielectric) CALL pcg_scale(nnr, invsqrt%of_r, z%of_r)
+                !
+                rznew = pcg_dot(ir_end, r%of_r, z%of_r)
+                !
+                CALL env_mp_sum(rznew, cell%dfft%comm)
+                !
+                rznew = rznew * cell%domega
                 !
                 IF (ABS(rznew) < 1.D-30) &
                     CALL io%error(routine, "Null step in gradient descent iteration", 1)
@@ -1385,31 +1414,38 @@ CONTAINS
                 END IF
                 !
                 rzold = rznew
-                p%of_r = z%of_r + beta * p%of_r
                 !
                 !------------------------------------------------------------------------
-                ! Apply operator to conjugate direction
+                ! New conjugate direction p and operator applied to it, Ap
                 !
-                IF (PRESENT(dielectric)) THEN
+                IF (ldielectric) THEN
                     !
-                    Ap%of_r = &
-                        (factsqrt%of_r + scr%of_r) * z%of_r + r%of_r + beta * Ap%of_r
+                    CALL pcg_directions_screened(nnr, beta, z%of_r, r%of_r, &
+                                                 factsqrt%of_r, scr%of_r, p%of_r, &
+                                                 Ap%of_r)
                     !
                 ELSE
-                    Ap%of_r = scr%of_r * z%of_r + r%of_r + beta * Ap%of_r
+                    CALL pcg_directions(nnr, beta, z%of_r, r%of_r, scr%of_r, p%of_r, &
+                                        Ap%of_r)
                 END IF
                 !
                 !------------------------------------------------------------------------
                 ! Step downhill
                 !
-                pAp = p%scalar_product(Ap)
+                pAp = pcg_dot(ir_end, p%of_r, Ap%of_r)
+                !
+                CALL env_mp_sum(pAp, cell%dfft%comm)
+                !
+                pAp = pAp * cell%domega
                 alpha = rzold / pAp
                 !
-                v%of_r = v%of_r + alpha * p%of_r
-                r%of_r = r%of_r - alpha * Ap%of_r
+                CALL pcg_step(nnr, alpha, p%of_r, Ap%of_r, v%of_r, r%of_r)
                 !
-                delta_en = r%euclidean_norm()
-                delta_qm = r%quadratic_mean()
+                delta_en = pcg_dot(ir_end, r%of_r, r%of_r)
+                !
+                CALL env_mp_sum(delta_en, cell%dfft%comm)
+                !
+                delta_qm = SQRT(delta_en / cell%nnt)
                 !
                 !------------------------------------------------------------------------
                 ! Print iteration results
@@ -1445,6 +1481,21 @@ CONTAINS
                 END IF
                 !
             END DO
+            !
+            !----------------------------------------------------------------------------
+            ! Bring the solution back to the host and release the device copies
+            !
+            CALL v%device_copyout()
+            CALL r%device_delete()
+            CALL z%device_delete()
+            CALL p%device_delete()
+            CALL Ap%device_delete()
+            CALL scr%device_delete()
+            !
+            IF (ldielectric) THEN
+                CALL invsqrt%device_delete()
+                CALL factsqrt%device_delete()
+            END IF
             !
             !----------------------------------------------------------------------------
             ! In PBC the potential need to have zero average
@@ -1541,6 +1592,32 @@ CONTAINS
     END SUBROUTINE pcg_multiply
     !------------------------------------------------------------------------------------
     !>
+    !! c = a
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_copy(n, a, c)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        REAL(DP), INTENT(OUT) :: c(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(a) copyout(c)
+        DO i = 1, n
+            c(i) = a(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_copy
+    !------------------------------------------------------------------------------------
+    !>
     !! a = a * b
     !!
     !------------------------------------------------------------------------------------
@@ -1621,6 +1698,34 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE pcg_directions
+    !------------------------------------------------------------------------------------
+    !>
+    !! p = z + beta * p and Ap = (factsqrt + scr) * z + r + beta * Ap
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_directions_screened(n, beta, z, r, factsqrt, scr, p, Ap)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: beta
+        REAL(DP), INTENT(IN) :: z(n), r(n), factsqrt(n), scr(n)
+        !
+        REAL(DP), INTENT(INOUT) :: p(n), Ap(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(z, r, factsqrt, scr) copy(p, Ap)
+        DO i = 1, n
+            p(i) = z(i) + beta * p(i)
+            Ap(i) = (factsqrt(i) + scr(i)) * z(i) + r(i) + beta * Ap(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_directions_screened
     !------------------------------------------------------------------------------------
     !>
     !! v = v + alpha * p and r = r - alpha * Ap
