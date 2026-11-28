@@ -241,10 +241,15 @@ To find such a place, add to `device_mark_stale` of both types, under
 missed sync then gives NaN instead of plausible numbers. This was done for this change
 and no output contained a NaN.
 
-Boundaries that are built on the host side (soft spheres, system, solvent-aware) are
-not affected: their fields are current on the host and the flags stay unset. When
-whole fields are printed (`verbose >= 3`) the electronic boundary is copied back after
-each update as before, and the dielectric is then built on the host.
+Boundaries that are built on the host side (soft spheres, system, solvent-aware) keep
+their fields current on the host and their flags unset. Their dielectric is built on
+the host and then copied to the device, where the solvers and `of_potential` use it;
+its host copies stay current. When whole fields are printed (`verbose >= 3`) the
+electronic boundary is handled in this way too.
+
+The sqrt-preconditioned solvers (`generalized_sqrt`, `linearized_pb_sqrt`) do all
+their set-up on the device and read no field of the dielectric on the host. The other
+solvers sync what they read at their entry points.
 
 On the 32-water grid (108x108x160) this keeps about 20 arrays of the size of the grid
 on the device, roughly 300 MB.

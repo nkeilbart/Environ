@@ -77,8 +77,8 @@ MODULE class_dielectric
         LOGICAL :: lupdate = .FALSE.
         !
         LOGICAL :: fields_on_device = .FALSE.
-        ! the fields built by of_boundary are kept on the device (when the boundary
-        ! keeps its own there) and are copied to the host only when asked for
+        ! the fields built by of_boundary are kept on the device; when they are also
+        ! built there, they are copied to the host only when asked for
         !
         !--------------------------------------------------------------------------------
         ! Basic properties of the dielectric space from input
@@ -441,7 +441,7 @@ CONTAINS
         !
         CLASS(environ_dielectric), INTENT(INOUT) :: this
         !
-        LOGICAL :: lelectronic, ldev
+        LOGICAL :: lelectronic, ldev, lfirst
         !
         CHARACTER(LEN=80) :: routine = 'dielectric_of_boundary'
         !
@@ -468,14 +468,17 @@ CONTAINS
         END SELECT
         !
         !--------------------------------------------------------------------------------
-        ! When the boundary keeps its fields on the device, the dielectric is built
-        ! there and its fields stay there too: they are placed on the device at the
-        ! first call (the moduli with their values, as they are only written on the
-        ! points owned by the process)
+        ! The fields of the dielectric are kept on the device, for the solvers and for
+        ! of_potential. When the boundary keeps its own fields there (ldev) the
+        ! dielectric is built on the device: its fields are placed there at the first
+        ! call (the moduli with their values, as they are only written on the points
+        ! owned by the process) and the host copies become out of date. Otherwise it
+        ! is built on the host and copied to the device afterwards.
         !
         ldev = this%boundary%fields_on_device
+        lfirst = .NOT. this%fields_on_device
         !
-        IF (ldev .AND. .NOT. this%fields_on_device) THEN
+        IF (ldev .AND. lfirst) THEN
             !
             CALL this%background%device_enter(.TRUE.)
             !
@@ -498,7 +501,6 @@ CONTAINS
             !
             IF (this%need_factsqrt) CALL this%factsqrt%device_enter(.FALSE.)
             !
-            this%fields_on_device = .TRUE.
         END IF
         !
         ASSOCIATE (nnr => this%epsilon%cell%nnr, &
@@ -583,7 +585,7 @@ CONTAINS
         END ASSOCIATE
         !
         !--------------------------------------------------------------------------------
-        ! The host copies of the fields are now out of date
+        ! Built on the device: the host copies of the fields are now out of date
         !
         IF (ldev) THEN
             !
@@ -597,7 +599,59 @@ CONTAINS
             !
             IF (this%need_factsqrt) CALL this%factsqrt%device_mark_stale()
             !
+        ELSE IF (lfirst) THEN
+            !
+            !----------------------------------------------------------------------------
+            ! Built on the host: place the fields on the device with their values
+            !
+            CALL this%background%device_enter(.TRUE.)
+            !
+            CALL this%epsilon%device_enter(.TRUE.)
+            !
+            CALL this%depsilon%device_enter(.TRUE.)
+            !
+            CALL device_enter_array(SIZE(this%gradlog%of_r), this%gradlog%of_r, .TRUE.)
+            !
+            CALL this%gradlog%modulus%device_enter(.TRUE.)
+            !
+            IF (this%need_gradient) THEN
+                !
+                CALL device_enter_array(SIZE(this%gradient%of_r), this%gradient%of_r, &
+                                        .TRUE.)
+                !
+                CALL this%gradient%modulus%device_enter(.TRUE.)
+                !
+            END IF
+            !
+            IF (this%need_factsqrt) CALL this%factsqrt%device_enter(.TRUE.)
+            !
+        ELSE
+            !
+            !----------------------------------------------------------------------------
+            ! Built on the host again: refresh the copies on the device
+            !
+            CALL this%epsilon%device_update_device()
+            !
+            CALL this%depsilon%device_update_device()
+            !
+            CALL device_update_device_array(SIZE(this%gradlog%of_r), this%gradlog%of_r)
+            !
+            CALL this%gradlog%modulus%device_update_device()
+            !
+            IF (this%need_gradient) THEN
+                !
+                CALL device_update_device_array(SIZE(this%gradient%of_r), &
+                                                this%gradient%of_r)
+                !
+                CALL this%gradient%modulus%device_update_device()
+                !
+            END IF
+            !
+            IF (this%need_factsqrt) CALL this%factsqrt%device_update_device()
+            !
         END IF
+        !
+        this%fields_on_device = .TRUE.
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE dielectric_of_boundary
@@ -1027,12 +1081,13 @@ CONTAINS
     ! with respect to the boundary and to the background follow from it and are
     ! computed where they are used.
     !
-    ! With OpenACC they run on the device when the boundary keeps its fields there
-    ! (ldev): the fields of the dielectric are then kept on the device as well, so
-    ! that nothing is copied. For a boundary that is built on the host they are
-    ! ordinary loops: copying the fields to the device and back at every call takes
-    ! longer than the loops themselves (96 water molecules, 108x108x160 grid: 19 ms
-    ! per call offloaded, 9 ms on the host).
+    ! With OpenACC the kernels of of_boundary run on the device when the boundary
+    ! keeps its fields there (ldev), so that nothing is copied. For a boundary that
+    ! is built on the host they are ordinary loops, and the results are copied to
+    ! the device afterwards: copying the fields of the boundary to the device at
+    ! every call would take longer than the loops themselves (96 water molecules,
+    ! 108x108x160 grid: 19 ms per call offloaded, 9 ms on the host). The kernels of
+    ! of_potential run on the device whenever the fields of the dielectric are there.
     !
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
