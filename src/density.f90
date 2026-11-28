@@ -166,13 +166,14 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE init_environ_density(this, cell, label)
+    SUBROUTINE init_environ_density(this, cell, label, zero)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         TYPE(environ_cell), TARGET, INTENT(IN) :: cell
         CHARACTER(LEN=*), OPTIONAL, INTENT(IN) :: label
+        LOGICAL, OPTIONAL, INTENT(IN) :: zero
         !
         CLASS(environ_density), INTENT(INOUT) :: this
         !
@@ -187,7 +188,17 @@ CONTAINS
         this%cell => cell
         !
         ALLOCATE (this%of_r(this%cell%nnr))
-        this%of_r = 0.D0
+        !
+        !--------------------------------------------------------------------------------
+        ! A work field that is written in full before it is read (zero = .FALSE.)
+        ! is left as allocated: setting it to zero touches the whole array on the
+        ! host, also when it is only ever used on the device
+        !
+        IF (PRESENT(zero)) THEN
+            IF (zero) this%of_r = 0.D0
+        ELSE
+            this%of_r = 0.D0
+        END IF
         !
         this%initialized = .TRUE.
         !

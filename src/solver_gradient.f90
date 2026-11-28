@@ -734,17 +734,18 @@ CONTAINS
                    tolvelect => this%tol)
             !
             !----------------------------------------------------------------------------
-            ! Initialize local densities
+            ! Initialize local densities: all of them are written in full by the
+            ! kernels below before they are read
             !
-            CALL invsqrt%init(cell)
+            CALL invsqrt%init(cell, zero=.FALSE.)
             !
-            CALL r%init(cell)
+            CALL r%init(cell, zero=.FALSE.)
             !
-            CALL z%init(cell)
+            CALL z%init(cell, zero=.FALSE.)
             !
-            CALL p%init(cell)
+            CALL p%init(cell, zero=.FALSE.)
             !
-            CALL Ap%init(cell)
+            CALL Ap%init(cell, zero=.FALSE.)
             !
             !----------------------------------------------------------------------------
             ! The solver works on the device when compiled with OpenACC: the potential,
@@ -1293,7 +1294,8 @@ CONTAINS
                    tolvelect => this%tol)
             !
             !----------------------------------------------------------------------------
-            ! Initialize local densities
+            ! Initialize local densities: all of them are written in full by the
+            ! kernels below before they are read
             !
             ldielectric = PRESENT(dielectric)
             !
@@ -1301,17 +1303,17 @@ CONTAINS
                 eps => dielectric%epsilon
                 factsqrt => dielectric%factsqrt
                 !
-                CALL invsqrt%init(cell)
+                CALL invsqrt%init(cell, zero=.FALSE.)
                 !
             END IF
             !
-            CALL r%init(cell)
+            CALL r%init(cell, zero=.FALSE.)
             !
-            CALL z%init(cell)
+            CALL z%init(cell, zero=.FALSE.)
             !
-            CALL p%init(cell)
+            CALL p%init(cell, zero=.FALSE.)
             !
-            CALL Ap%init(cell)
+            CALL Ap%init(cell, zero=.FALSE.)
             !
             !----------------------------------------------------------------------------
             ! The solver works on the device when compiled with OpenACC, as in

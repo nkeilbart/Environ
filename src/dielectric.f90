@@ -691,7 +691,7 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
-        CALL gradient%init(charges%cell)
+        CALL gradient%init(charges%cell, zero=.FALSE.) ! written in full below
         !
         !--------------------------------------------------------------------------------
         ! When the fields of the dielectric are on the device the gradient of the

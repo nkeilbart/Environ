@@ -129,13 +129,14 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE init_environ_gradient(this, cell, label)
+    SUBROUTINE init_environ_gradient(this, cell, label, zero)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         TYPE(environ_cell), TARGET, INTENT(IN) :: cell
         CHARACTER(LEN=*), OPTIONAL, INTENT(IN) :: label
+        LOGICAL, OPTIONAL, INTENT(IN) :: zero
         !
         CLASS(environ_gradient), INTENT(INOUT) :: this
         !
@@ -152,12 +153,17 @@ CONTAINS
             modulus_label = TRIM(ADJUSTL(label))//'_modulus'
         END IF
         !
-        CALL this%modulus%init(cell, modulus_label)
+        CALL this%modulus%init(cell, modulus_label, zero)
         !
         this%cell => cell
         !
         ALLOCATE (this%of_r(3, this%cell%nnr))
-        this%of_r = 0.D0
+        !
+        IF (PRESENT(zero)) THEN ! see init_environ_density
+            IF (zero) this%of_r = 0.D0
+        ELSE
+            this%of_r = 0.D0
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE init_environ_gradient
