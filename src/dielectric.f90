@@ -519,9 +519,14 @@ CONTAINS
     END SUBROUTINE dielectric_of_boundary
     !------------------------------------------------------------------------------------
     !>
+    !! Polarization charge of the dielectric in the given potential. If dedielectric
+    !! is present it also receives the contribution of the dielectric to the
+    !! derivative of the energy with respect to the boundary, with the sign and the
+    !! values that calc_dedielectric_dboundary subtracts: both need the gradient of
+    !! the same potential, which is then only computed once.
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE dielectric_of_potential(this, charges, potential)
+    SUBROUTINE dielectric_of_potential(this, charges, potential, dedielectric)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -529,6 +534,7 @@ CONTAINS
         TYPE(environ_density), INTENT(IN) :: charges, potential
         !
         CLASS(environ_dielectric), INTENT(INOUT) :: this
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: dedielectric
         !
         TYPE(environ_gradient) :: gradient
         !
@@ -550,10 +556,18 @@ CONTAINS
         !
         CALL this%boundary%cores%derivatives%gradient(potential, gradient)
         !
-        CALL this%gradlog%scalar_product(gradient, this%density)
-        !
-        this%density%of_r = this%density%of_r / fpi / e2 + charges%of_r * &
-                            (1.D0 - this%epsilon%of_r) / this%epsilon%of_r
+        ASSOCIATE (nnr => charges%cell%nnr, &
+                   ir_end => charges%cell%ir_end)
+            !
+            CALL dielectric_polarization_kernel(nnr, ir_end, this%gradlog%of_r, &
+                                                gradient%of_r, charges%of_r, &
+                                                this%epsilon%of_r, this%density%of_r)
+            !
+            IF (PRESENT(dedielectric)) &
+                CALL dielectric_deboundary_kernel(nnr, ir_end, gradient%of_r, &
+                                                  this%depsilon%of_r, dedielectric%of_r)
+            !
+        END ASSOCIATE
         !
         CALL gradient%destroy()
         !
@@ -1159,6 +1173,80 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE dielectric_factsqrt_regions_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! density = gradlog . gradv / (fpi e2) + charges * (1 - eps) / eps; the scalar
+    !! product is only defined on the first ir_end points (the points owned by this
+    !! process) and is zero on the others
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_polarization_kernel(n, ir_end, gradlog, gradv, charges, eps, &
+                                              density)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: gradlog(3, n), gradv(3, n), charges(n), eps(n)
+        !
+        REAL(DP), INTENT(OUT) :: density(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: dot
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (i <= ir_end) THEN
+                !
+                dot = gradlog(1, i) * gradv(1, i) + gradlog(2, i) * gradv(2, i) + &
+                      gradlog(3, i) * gradv(3, i)
+                !
+            ELSE
+                dot = 0.D0
+            END IF
+            !
+            density(i) = dot / fpi / e2 + charges(i) * (1.D0 - eps(i)) / eps(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_polarization_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! de = |gradv|**2 * deps / (2 fpi e2) on the first ir_end points, zero on the
+    !! others: what calc_dedielectric_dboundary subtracts from the derivative of the
+    !! energy with respect to the boundary
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_deboundary_kernel(n, ir_end, gradv, deps, de)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: gradv(3, n), deps(n)
+        !
+        REAL(DP), INTENT(OUT) :: de(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: modulus
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (i <= ir_end) THEN
+                modulus = SQRT(gradv(1, i)**2 + gradv(2, i)**2 + gradv(3, i)**2)
+            ELSE
+                modulus = 0.D0
+            END IF
+            !
+            de(i) = modulus**2 * deps(i) * 0.5D0 / fpi / e2
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_deboundary_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

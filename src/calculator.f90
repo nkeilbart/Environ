@@ -99,6 +99,8 @@ CONTAINS
         !
         TYPE(environ_density) :: aux
         TYPE(environ_density) :: de_dboundary
+        TYPE(environ_density) :: dedielectric
+        LOGICAL :: ldedielectric
         !
         TYPE(environ_main), POINTER :: main
         TYPE(environ_setup), POINTER :: setup
@@ -151,6 +153,7 @@ CONTAINS
         ! If updating, calculate new potentials
         !
         main%dvtot%of_r = 0.D0
+        ldedielectric = .FALSE.
         !
         CALL aux%init(setup%system_cell)
         !
@@ -178,7 +181,28 @@ CONTAINS
             !
             main%dvtot%of_r = aux%of_r - main%vreference%of_r
             !
-            CALL main%environment_charges%of_potential(main%velectrostatic)
+            !----------------------------------------------------------------------------
+            ! The polarization charge and the contribution of the dielectric to the
+            ! derivative of the energy with respect to the boundary, which is added
+            ! below, both need the gradient of this potential: when both are wanted
+            ! they are computed together
+            !
+            ldedielectric = .FALSE.
+            !
+            IF (setup%lsoftcavity .AND. setup%lsoftsolvent .AND. setup%lstatic) &
+                ldedielectric = main%environment_charges%include_dielectric .AND. &
+                                ASSOCIATED(main%environment_charges%dielectric, main%static)
+            !
+            IF (ldedielectric) THEN
+                !
+                CALL dedielectric%init(setup%environment_cell)
+                !
+                CALL main%environment_charges%of_potential(main%velectrostatic, &
+                                                           dedielectric)
+                !
+            ELSE
+                CALL main%environment_charges%of_potential(main%velectrostatic)
+            END IF
             !
             CALL main%environment_charges%printout()
             !
@@ -226,8 +250,15 @@ CONTAINS
                                                           de_dboundary)
                 !
                 ! if dielectric embedding, calculate dielectric contribution
-                IF (setup%lstatic) &
-                    CALL main%static%de_dboundary(main%velectrostatic, de_dboundary)
+                IF (setup%lstatic) THEN
+                    !
+                    IF (ldedielectric) THEN
+                        de_dboundary%of_r = de_dboundary%of_r - dedielectric%of_r
+                    ELSE
+                        CALL main%static%de_dboundary(main%velectrostatic, de_dboundary)
+                    END IF
+                    !
+                END IF
                 !
                 ! if solvent-aware interface correct the potential
                 IF (main%solvent%solvent_aware) &
@@ -274,6 +305,8 @@ CONTAINS
         END IF
         !
         CALL aux%destroy()
+        !
+        IF (ldedielectric) CALL dedielectric%destroy()
         IF (main%setup%lsmearedions)  &
             main%dvtot%of_r = main%dvtot%of_r + main%environment_ions%potential_shift
         !
