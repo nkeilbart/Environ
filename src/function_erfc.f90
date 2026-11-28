@@ -1395,10 +1395,9 @@ CONTAINS
         !
         CALL erfc_gradient_times_others_kernel(cell%nnr, cell%ir_end, ngrid, step, &
                                                cell%at, cell%bg, cell%origin, &
-                                               cell%corners, lo(:, index), &
-                                               cnt(:, index), index, gscale, n, nnb, &
-                                               nb, pos, width, spread, cutoff, vzero, &
-                                               dscale, partial)
+                                               cell%corners, lo, cnt, index, gscale, n, &
+                                               nnb, nb, pos, width, spread, cutoff, &
+                                               vzero, dscale, partial)
         !
         DEALLOCATE (lo, cnt, nb, pos, width, spread, cutoff, vzero, dscale)
         !
@@ -1443,7 +1442,7 @@ CONTAINS
         !
         CALL erfc_gradient_times_others_sum(cell%nnr, cell%ir_end, ngrid, step, cell%at, &
                                             cell%bg, cell%origin, cell%corners, &
-                                            lo(:, index), cnt(:, index), index, gscale, &
+                                            lo, cnt, index, gscale, &
                                             n, nnb, nb, pos, width, spread, cutoff, &
                                             vzero, dscale, field, integral)
         !
@@ -1558,7 +1557,8 @@ CONTAINS
         !
         IMPLICIT NONE
         !
-        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3), indx, n, nnb, nb(n)
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), indx, n, nnb, nb(n)
+        INTEGER, INTENT(IN) :: lo(3, n), cnt(3, n)
         REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
         REAL(DP), INTENT(IN) :: gscale
         REAL(DP), INTENT(IN) :: pos(3, n), width(n), spread(n), cutoff(n)
@@ -1567,7 +1567,7 @@ CONTAINS
         REAL(DP), INTENT(INOUT) :: partial(3, nnr)
         !
         INTEGER :: i, k, m, m1, m2, m3
-        LOGICAL :: physical
+        LOGICAL :: physical, inbox
         REAL(DP) :: r(3), rk(3), r2, dist, arg, fact, val, sk, p1, p2, p3
         !
         !--------------------------------------------------------------------------------
@@ -1582,16 +1582,16 @@ CONTAINS
         END DO
         !
         !$acc parallel loop collapse(3) present(partial) &
-        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners) &
+        !$acc & copyin(ngrid, lo, cnt, step, at, bg, origin, corners) &
         !$acc & copyin(nb, pos, width, spread, cutoff, vzero, dscale) &
         !$acc & private(i, k, m, r, rk, r2, physical, dist, arg, fact, val, sk) &
-        !$acc & private(p1, p2, p3)
-        DO m3 = 0, cnt(3) - 1
+        !$acc & private(p1, p2, p3, inbox)
+        DO m3 = 0, cnt(3, indx) - 1
             !
-            DO m2 = 0, cnt(2) - 1
+            DO m2 = 0, cnt(2, indx) - 1
                 !
-                DO m1 = 0, cnt(1) - 1
-                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                DO m1 = 0, cnt(1, indx) - 1
+                    i = cell_box_index(m1, m2, m3, lo(:, indx), ngrid)
                     !
                     IF (i < 1 .OR. i > nnr) CYCLE
                     !
@@ -1616,14 +1616,23 @@ CONTAINS
                     !
                     !--------------------------------------------------------------------
                     ! Times the other functions; they keep their constant value beyond
-                    ! their cutoff and on the points that are not generated (i > ir_end)
+                    ! their cutoff and on the points that are not generated (i > ir_end).
+                    ! A point outside the box of a function is beyond its cutoff, so
+                    ! the distance is only computed for the points inside it.
                     !
                     !$acc loop seq
                     DO m = 1, nnb
                         k = nb(m)
                         sk = vzero(k)
                         !
-                        IF (i <= ir_end) THEN
+                        inbox = .FALSE.
+                        !
+                        IF (i <= ir_end) inbox = cell_box_contains(m1, m2, m3, &
+                                                                   lo(:, indx), &
+                                                                   lo(:, k), cnt(:, k), &
+                                                                   ngrid)
+                        !
+                        IF (inbox) THEN
                             !
                             CALL cell_grid_distance(i, ngrid, step, at, bg, origin, &
                                                     corners, 0, 1, pos(:, k), rk, r2, &
@@ -1673,7 +1682,8 @@ CONTAINS
         !
         IMPLICIT NONE
         !
-        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), lo(3), cnt(3), indx, n, nnb, nb(n)
+        INTEGER, INTENT(IN) :: nnr, ir_end, ngrid(8), indx, n, nnb, nb(n)
+        INTEGER, INTENT(IN) :: lo(3, n), cnt(3, n)
         REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
         REAL(DP), INTENT(IN) :: gscale
         REAL(DP), INTENT(IN) :: pos(3, n), width(n), spread(n), cutoff(n)
@@ -1684,7 +1694,7 @@ CONTAINS
         REAL(DP), INTENT(OUT) :: total(3)
         !
         INTEGER :: i, k, m, m1, m2, m3
-        LOGICAL :: physical
+        LOGICAL :: physical, inbox
         REAL(DP) :: r(3), rk(3), r2, dist, arg, fact, val, sk, p1, p2, p3
         REAL(DP) :: t1, t2, t3
         !
@@ -1695,16 +1705,16 @@ CONTAINS
         t3 = 0.D0
         !
         !$acc parallel loop collapse(3) copyin(field) reduction(+:t1, t2, t3) &
-        !$acc & copyin(ngrid, lo, step, at, bg, origin, corners) &
+        !$acc & copyin(ngrid, lo, cnt, step, at, bg, origin, corners) &
         !$acc & copyin(nb, pos, width, spread, cutoff, vzero, dscale) &
         !$acc & private(i, k, m, r, rk, r2, physical, dist, arg, fact, val, sk) &
-        !$acc & private(p1, p2, p3)
-        DO m3 = 0, cnt(3) - 1
+        !$acc & private(p1, p2, p3, inbox)
+        DO m3 = 0, cnt(3, indx) - 1
             !
-            DO m2 = 0, cnt(2) - 1
+            DO m2 = 0, cnt(2, indx) - 1
                 !
-                DO m1 = 0, cnt(1) - 1
-                    i = cell_box_index(m1, m2, m3, lo, ngrid)
+                DO m1 = 0, cnt(1, indx) - 1
+                    i = cell_box_index(m1, m2, m3, lo(:, indx), ngrid)
                     !
                     IF (i < 1 .OR. i > ir_end) CYCLE
                     !
@@ -1729,14 +1739,23 @@ CONTAINS
                     !
                     !--------------------------------------------------------------------
                     ! Times the other functions; they keep their constant value beyond
-                    ! their cutoff and on the points that are not generated (i > ir_end)
+                    ! their cutoff and on the points that are not generated (i > ir_end).
+                    ! A point outside the box of a function is beyond its cutoff, so
+                    ! the distance is only computed for the points inside it.
                     !
                     !$acc loop seq
                     DO m = 1, nnb
                         k = nb(m)
                         sk = vzero(k)
                         !
-                        IF (i <= ir_end) THEN
+                        inbox = .FALSE.
+                        !
+                        IF (i <= ir_end) inbox = cell_box_contains(m1, m2, m3, &
+                                                                   lo(:, indx), &
+                                                                   lo(:, k), cnt(:, k), &
+                                                                   ngrid)
+                        !
+                        IF (inbox) THEN
                             !
                             CALL cell_grid_distance(i, ngrid, step, at, bg, origin, &
                                                     corners, 0, 1, pos(:, k), rk, r2, &

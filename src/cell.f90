@@ -49,7 +49,7 @@ MODULE class_cell
     !
     PRIVATE
     !
-    PUBLIC :: cell_grid_distance, cell_box_index
+    PUBLIC :: cell_grid_distance, cell_box_index, cell_box_contains
     !
     !------------------------------------------------------------------------------------
     !>
@@ -870,6 +870,34 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END FUNCTION cell_box_index
+    !------------------------------------------------------------------------------------
+    !>
+    !! True if point (m1, m2, m3) of the box that starts at lo is also a point of the
+    !! box (lo2, cnt2), both returned by grid_box (see grid_parameters for ngrid).
+    !! Along each direction a box is a range of indices on a ring of nr points.
+    !!
+    !! A function is constant beyond its cutoff, and its box holds every point within
+    !! the cutoff, so this integer test tells where another function does not have
+    !! to be evaluated, without computing a distance.
+    !!
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION cell_box_contains(m1, m2, m3, lo, lo2, cnt2, ngrid)
+        !--------------------------------------------------------------------------------
+        !$acc routine seq
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: m1, m2, m3, lo(3), lo2(3), cnt2(3), ngrid(8)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        cell_box_contains = &
+            MODULO(MODULO(lo(1) + m1, ngrid(5)) - lo2(1), ngrid(5)) < cnt2(1) .AND. &
+            MODULO(MODULO(lo(2) + m2, ngrid(6)) - lo2(2), ngrid(6)) < cnt2(2) .AND. &
+            MODULO(MODULO(lo(3) + m3, ngrid(7)) - lo2(3), ngrid(7)) < cnt2(3)
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION cell_box_contains
     !------------------------------------------------------------------------------------
     !>
     !! Minimum-image displacement r, and its square modulus r2, of grid point ir from
