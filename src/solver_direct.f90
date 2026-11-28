@@ -294,6 +294,26 @@ CONTAINS
         END IF
         !
         !--------------------------------------------------------------------------------
+        ! And for the Mott-Schottky correction
+        !
+        IF (this%corrections_method == 'ms') THEN
+            !
+            IF (.NOT. PRESENT(semiconductor)) &
+                CALL io%error(routine, "Missing semiconductor for the ms correction", 1)
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vms_add(semiconductor%base, charge, dipole, &
+                                                     quadrupole, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
         ! Using a local variable for the potential because the routine may be
         ! called with the same argument for charges and potential
         !
@@ -512,7 +532,8 @@ CONTAINS
     !>
     !! True if the direct solver applies a correction that works on the host, so that
     !! a caller that keeps its fields on the device has to synchronize them around
-    !! the solver. The parabolic and gcs corrections work where the fields are.
+    !! the solver. The parabolic, gcs and ms corrections work where the fields are;
+    !! the combined ms-gcs correction works on the host.
     !!
     !------------------------------------------------------------------------------------
     LOGICAL FUNCTION host_corrections(this)
@@ -526,7 +547,8 @@ CONTAINS
         !
         host_corrections = this%cores%has_corrections .AND. &
                            this%corrections_method /= 'parabolic' .AND. &
-                           this%corrections_method /= 'gcs'
+                           this%corrections_method /= 'gcs' .AND. &
+                           this%corrections_method /= 'ms'
         !
         !--------------------------------------------------------------------------------
     END FUNCTION host_corrections

@@ -100,6 +100,7 @@ MODULE class_core_1da
         PROCEDURE :: calc_grad_vgcs => calc_1da_grad_vgcs
         !
         PROCEDURE :: calc_vms => calc_1da_vms
+        PROCEDURE :: calc_vms_add => calc_1da_vms_add
         PROCEDURE :: calc_grad_vms => calc_1da_grad_vms
         !
         PROCEDURE :: calc_vms_gcs => calc_1da_vms_gcs
@@ -1014,28 +1015,53 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: v
         !
-        REAL(DP), POINTER :: vms(:)
-        !
-        INTEGER :: i, icount
-        !
-        REAL(DP) :: kbt, invkbt
-        REAL(DP) :: ez, fact, delta_vms
-        REAL(DP) :: arg, const, depletion_length
-        REAL(DP) :: area, vtmp, vbound, distance
         REAL(DP) :: charge, dipole(3), quadrupole(3)
         !
-        TYPE(environ_density), TARGET :: local
+        CHARACTER(LEN=80) :: routine = 'calc_1da_vms'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. ASSOCIATED(v%cell, charges%cell)) &
+            CALL io%error(routine, "Mismatch in domains of potential and charges", 1)
+        !
+        CALL this%calc_vperiodic_moments(charges, charge, dipole, quadrupole)
+        !
+        CALL this%calc_vms_add(semiconductor, charge, dipole, quadrupole, v)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_1da_vms
+    !------------------------------------------------------------------------------------
+    !>
+    !! Adds to v, the potential of charges with the given multipoles
+    !! (calc_vperiodic_moments), the Mott-Schottky correction: the parabolic
+    !! correction, shifted so that the potential matches the analytic solution at
+    !! the boundary with the semiconductor, and the analytic solution of the
+    !! depletion region in place of the linear term beyond that boundary. The
+    !! correction depends on v itself, which is read and updated where it is, on the
+    !! device when it is there.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_1da_vms_add(this, semiconductor, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_1da), INTENT(IN) :: this
+        TYPE(environ_semiconductor_base), INTENT(IN) :: semiconductor
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        INTEGER :: icount
+        REAL(DP) :: ez, fact, pfact, delta_vms
+        REAL(DP) :: arg, const, depletion_length
+        REAL(DP) :: area, vbound
         !
         CHARACTER(LEN=80) :: routine = 'calc_1da_vms'
         !
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        !--------------------------------------------------------------------------------
-        !
-        IF (.NOT. ASSOCIATED(v%cell, charges%cell)) &
-            CALL io%error(routine, "Mismatch in domains of potential and charges", 1)
         !
         IF (v%cell%nnr /= this%nnr) &
             CALL io%error(routine, "Mismatch in domains of potential and solver", 1)
@@ -1044,44 +1070,20 @@ CONTAINS
             CALL io%error(routine, &
                           "Option not yet implemented: 1D Poisson-Boltzmann solver only for 2D systems", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
         ASSOCIATE (comm => v%cell%dfft%comm, &
                    nnr => v%cell%nnr, &
                    omega => v%cell%omega, &
                    slab_axis => this%axis, &
                    axis_length => this%size, &
-                   axis => this%x, &
                    xstern => semiconductor%sc_distance)
             !
-            !----------------------------------------------------------------------------
-            ! Set Boltzmann factors
-            !
-            kbt = semiconductor%temperature * K_BOLTZMANN_RY
-            invkbt = 1.D0 / kbt
-            !
-            !----------------------------------------------------------------------------
-            ! Initialize local densities
-            !
-            CALL local%init(v%cell)
-            !
-            vms => local%of_r
             area = omega / axis_length
             !
             !----------------------------------------------------------------------------
-            ! Compute multipoles of the system w.r.t the chosen origin
+            ! Constants of the parabolic correction, which is applied first
             !
-            CALL charges%multipoles(this%origin, charge, dipole, quadrupole, this%ir, &
-                                    this%r)
-            !
-            !----------------------------------------------------------------------------
-            ! First apply parabolic correction
-            !
-            fact = e2 * tpi / omega
-            const = -pi / 3.D0 * charge / axis_length * e2 - fact * quadrupole(slab_axis)
-            !
-            vms = -charge * axis(1, :)**2 + 2.D0 * dipole(slab_axis) * axis(1, :)
-            vms = fact * vms + const
+            pfact = e2 * tpi / omega
+            const = -pi / 3.D0 * charge / axis_length * e2 - pfact * quadrupole(slab_axis)
             !
             !----------------------------------------------------------------------------
             ! Compute the physical properties of the interface
@@ -1101,20 +1103,13 @@ CONTAINS
                 WRITE (io%debug_unit, *) "delta_vms: ", delta_vms
             END IF
             !
-            vbound = 0.D0
-            icount = 0
+            !----------------------------------------------------------------------------
+            ! Compute value of the reference potential at the boundary with the
+            ! semiconductor
             !
-            DO i = 1, nnr
-                !
-                IF (ABS(axis(1, i)) >= xstern) THEN
-                    icount = icount + 1
-                    !
-                    vbound = vbound + v%of_r(i) + vms(i) - &
-                             ez * (ABS(axis(1, i)) - xstern)
-                    !
-                END IF
-                !
-            END DO
+            CALL gcs_boundary_kernel(nnr, this%pdim, this%x, pfact, const, charge, &
+                                     dipole(slab_axis), ez, xstern, v%of_r, vbound, &
+                                     icount)
             !
             CALL env_mp_sum(icount, comm)
             !
@@ -1123,49 +1118,23 @@ CONTAINS
             vbound = vbound / DBLE(icount)
             !
             !----------------------------------------------------------------------------
-            ! Compute the analytic potential and charge
+            ! Add the shifted parabolic correction, and the analytic potential in place
+            ! of the linear term beyond the boundary
             !
-            vms = vms - vbound - delta_vms
-            !
-            DO i = 1, nnr
-                !
-                IF (ABS(axis(1, i)) >= xstern) THEN
-                    distance = ABS(axis(1, i)) - xstern
-                    !
-                    !--------------------------------------------------------------------
-                    ! Only applies parabolic equation if still within the depletion width
-                    !
-                    IF (distance <= depletion_length) THEN
-                        !
-                        vtmp = (distance)**2.D0 / fact / 4.D0 + ez * (distance)
-                        ! Mott-Schottky analytic solution on the outside
-                        !
-                    ELSE
-                        vtmp = 0.D0
-                    END IF
-                    !
-                    vms(i) = vms(i) + vtmp - ez * distance
-                    ! remove source potential (linear) and add analytic one
-                    !
-                END IF
-                !
-            END DO
-            !
-            v%of_r = v%of_r + vms
-            !
-            !----------------------------------------------------------------------------
-            ! Clean up local densities
-            !
-            CALL local%destroy()
+            CALL ms_potential_kernel(nnr, this%pdim, this%x, pfact, const, charge, &
+                                     dipole(slab_axis), vbound, delta_vms, xstern, &
+                                     depletion_length, fact, ez, v%of_r)
             !
         END ASSOCIATE
         !
         CALL env_stop_clock(routine)
         !
         !--------------------------------------------------------------------------------
-    END SUBROUTINE calc_1da_vms
+    END SUBROUTINE calc_1da_vms_add
     !------------------------------------------------------------------------------------
     !>
+    !! The Mott-Schottky correction only changes the gradient of the potential by the
+    !! gradient of the parabolic correction
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE calc_1da_grad_vms(this, semiconductor, charges, grad_v)
@@ -1179,25 +1148,14 @@ CONTAINS
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad_v
         !
-        REAL(DP), POINTER :: grad_vms(:, :)
-        !
-        INTEGER :: i
-        !
-        REAL(DP) :: kbt, invkbt
-        REAL(DP) :: ez, fact, delta_vms
-        REAL(DP) :: arg
-        REAL(DP) :: area, dvtmp_dx
+        REAL(DP) :: fact
         REAL(DP) :: charge, dipole(3), quadrupole(3)
-        !
-        TYPE(environ_gradient), TARGET :: glocal
         !
         CHARACTER(LEN=80) :: routine = 'calc_1da_grad_vms'
         !
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        !--------------------------------------------------------------------------------
         !
         IF (.NOT. ASSOCIATED(grad_v%cell, charges%cell)) &
             CALL io%error(routine, "Mismatch in domains of potential and charges", 1)
@@ -1209,43 +1167,22 @@ CONTAINS
             CALL io%error(routine, &
                           "Option not yet implemented: 1D Poisson-Boltzmann solver only for 2D systems", 1)
         !
-        !--------------------------------------------------------------------------------
-        !
-        ASSOCIATE (slab_axis => this%axis, &
-                   permittivity => semiconductor%permittivity)
-            !
-            !----------------------------------------------------------------------------
-            ! Set Boltzmann factors
-            !
-            kbt = semiconductor%temperature * K_BOLTZMANN_RY
-            invkbt = 1.D0 / kbt
-            !
-            !----------------------------------------------------------------------------
-            ! Initialize local densities
-            !
-            CALL glocal%init(grad_v%cell)
-            !
-            grad_vms => glocal%of_r
+        ASSOCIATE (cell => grad_v%cell, &
+                   slab_axis => this%axis)
             !
             !----------------------------------------------------------------------------
             ! Compute multipoles of the system w.r.t the chosen origin
             !
-            CALL charges%multipoles(this%origin, charge, dipole, quadrupole, this%ir, &
-                                    this%r)
+            CALL this%calc_vperiodic_moments(charges, charge, dipole, quadrupole)
             !
             !----------------------------------------------------------------------------
-            ! First compute the gradient of parabolic correction
+            ! Add the gradient of parabolic correction
             !
-            fact = e2 * fpi / grad_v%cell%omega
-            grad_vms(slab_axis, :) = dipole(slab_axis) - charge * this%x(1, :)
-            grad_vms = grad_vms * fact
+            fact = e2 * fpi / cell%omega
             !
-            grad_v%of_r = grad_v%of_r + grad_vms
-            !
-            !----------------------------------------------------------------------------
-            ! Clean up local densities
-            !
-            CALL glocal%destroy()
+            CALL parabolic_gradient_kernel(cell%nnr, this%pdim, this%dim, slab_axis, &
+                                           this%x, fact, charge, dipole(1), dipole(2), &
+                                           dipole(3), dipole(slab_axis), grad_v%of_r)
             !
         END ASSOCIATE
         !
@@ -1634,7 +1571,7 @@ CONTAINS
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
-    !                 KERNELS OF THE PARABOLIC AND GCS CORRECTIONS
+    !               KERNELS OF THE PARABOLIC, GCS AND MS CORRECTIONS
     !
     ! Plain-array kernels, offloaded with OpenACC: the arrays that are on the device
     ! are used there, the others are copied. The displacements of the grid points
@@ -1809,7 +1746,8 @@ CONTAINS
     END SUBROUTINE parabolic_gradient_kernel
     !------------------------------------------------------------------------------------
     !>
-    !! Sum, over the points beyond the boundary with the electrolyte (|x| >= xstern),
+    !! Sum, over the points beyond the boundary with the electrolyte or with the
+    !! semiconductor (|x| >= xstern),
     !! of the corrected potential referred to that boundary,
     !!
     !!     v + pfact * (-charge * x**2 + 2 * ds * x) + const - ez * (|x| - xstern)
@@ -1984,6 +1922,62 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE gcs_gradient_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! v = v + parabolic correction - vbound - delta_vms and, beyond the boundary
+    !! with the semiconductor (|x| >= xstern), the Mott-Schottky solution of the
+    !! depletion region in place of the linear term ez * (|x| - xstern)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE ms_potential_kernel(nnr, pdim, x, pfact, const, charge, ds, vbound, &
+                                   delta_vms, xstern, depletion_length, fact, ez, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, pdim
+        REAL(DP), INTENT(IN) :: x(pdim, nnr)
+        REAL(DP), INTENT(IN) :: pfact, const, charge, ds, vbound, delta_vms, xstern
+        REAL(DP), INTENT(IN) :: depletion_length, fact, ez
+        !
+        REAL(DP), INTENT(INOUT) :: v(nnr)
+        !
+        INTEGER :: i
+        REAL(DP) :: t, distance, vtmp
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copy(v) copyin(x) private(t, distance, vtmp)
+        DO i = 1, nnr
+            t = -charge * x(1, i)**2 + 2.D0 * ds * x(1, i)
+            t = pfact * t + const
+            t = t - vbound - delta_vms
+            !
+            IF (ABS(x(1, i)) >= xstern) THEN
+                distance = ABS(x(1, i)) - xstern
+                !
+                !------------------------------------------------------------------------
+                ! Only applies parabolic equation if still within the depletion width
+                !
+                IF (distance <= depletion_length) THEN
+                    !
+                    vtmp = (distance)**2.D0 / fact / 4.D0 + ez * (distance)
+                    ! Mott-Schottky analytic solution on the outside
+                    !
+                ELSE
+                    vtmp = 0.D0
+                END IF
+                !
+                t = t + vtmp - ez * distance
+                ! remove source potential (linear) and add analytic one
+                !
+            END IF
+            !
+            v(i) = v(i) + t
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE ms_potential_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

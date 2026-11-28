@@ -112,6 +112,7 @@ MODULE class_core
         PROCEDURE :: calc_grad_vgcs
         !
         PROCEDURE :: calc_vms
+        PROCEDURE :: calc_vms_add
         PROCEDURE :: calc_grad_vms
         !
         PROCEDURE :: calc_vms_gcs
@@ -696,6 +697,29 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_vms
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vms_add(this, semiconductor, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_semiconductor_base), INTENT(IN) :: semiconductor
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vms_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vms_add
     !------------------------------------------------------------------------------------
     !>
     !!

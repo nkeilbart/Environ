@@ -184,6 +184,13 @@ call) and 4e-16 on the GPU; gradient within 1e-17 on the CPU and 2e-19 on the GP
 On the device the average of the potential beyond the boundary with the electrolyte
 is a sum in a different order, and `EXP` and `LOG` are those of the device.
 
+The Mott-Schottky correction (`ms_potential_kernel`, and the parabolic kernel for
+its gradient) is treated in the same way. Against the original routines, in the same
+run (the two runs of `tests/pw_ms`): potential identical on the CPU and within 2e-16
+relative on the GPU; gradient within 2e-16 on the CPU and 1e-17 on the GPU. The
+combined Mott-Schottky and Gouy-Chapman-Stern correction (`ms-gcs`) is not ported:
+it still works on the host, and the solvers synchronize their fields around it.
+
 The array `x` is now set to zero when it is allocated. Its elements for the points
 that are not physical, or not owned by the process, were never assigned before.
 
