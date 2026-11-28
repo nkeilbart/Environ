@@ -198,18 +198,10 @@ CONTAINS
         v%of_r = 0.D0
         !
         !--------------------------------------------------------------------------------
-        ! The solvers read fields of the dielectric on the host
+        ! The solvers other than the sqrt-preconditioned one read fields of the
+        ! dielectric on the host
         !
-        IF (this%preconditioner == 'sqrt') THEN
-            !
-            CALL charges%dielectric%epsilon%device_sync_host()
-            !
-            IF (charges%dielectric%need_factsqrt) &
-                CALL charges%dielectric%factsqrt%device_sync_host()
-            !
-        ELSE
-            CALL charges%dielectric%sync_host()
-        END IF
+        IF (this%preconditioner /= 'sqrt') CALL charges%dielectric%sync_host()
         !
         IF (this%auxiliary == 'none') THEN
             !
@@ -274,17 +266,10 @@ CONTAINS
         v%of_r = 0.D0
         !
         !--------------------------------------------------------------------------------
-        ! The solvers read fields of the dielectric on the host
+        ! The solvers other than the sqrt-preconditioned one read fields of the
+        ! dielectric on the host
         !
-        IF (this%preconditioner == 'sqrt') THEN
-            !
-            CALL dielectric%epsilon%device_sync_host()
-            !
-            IF (dielectric%need_factsqrt) CALL dielectric%factsqrt%device_sync_host()
-            !
-        ELSE
-            CALL dielectric%sync_host()
-        END IF
+        IF (this%preconditioner /= 'sqrt') CALL dielectric%sync_host()
         !
         IF (this%auxiliary == 'none') THEN
             !
@@ -338,9 +323,6 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        IF (ASSOCIATED(charges%dielectric)) CALL charges%dielectric%sync_host()
-        ! the solver reads fields of the dielectric on the host
         !
         CALL local_screening%init(v%cell)
         !
@@ -426,9 +408,6 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        IF (PRESENT(dielectric)) CALL dielectric%sync_host()
-        ! the solver reads fields of the dielectric on the host
         !
         CALL local_screening%init(v%cell)
         !
@@ -759,8 +738,6 @@ CONTAINS
             !
             CALL invsqrt%init(cell)
             !
-            invsqrt%of_r = 1.D0 / SQRT(dielectric%epsilon%of_r)
-            !
             CALL r%init(cell)
             !
             CALL z%init(cell)
@@ -770,35 +747,81 @@ CONTAINS
             CALL Ap%init(cell)
             !
             !----------------------------------------------------------------------------
+            ! The solver works on the device when compiled with OpenACC: the potential,
+            ! the charges and the fields of the dielectric are placed there (the latter
+            ! are found there if the dielectric keeps them on the device), the work
+            ! fields are created there, and the Poisson solver, its corrections and
+            ! the kernels below find them all there.
+            !
+            nnr = cell%nnr
+            ir_end = cell%ir_end
+            !
+            CALL v%device_enter(.TRUE.)
+            !
+            CALL b%device_enter(.TRUE.)
+            !
+            CALL factsqrt%device_enter(.TRUE.)
+            !
+            CALL dielectric%epsilon%device_enter(.TRUE.)
+            !
+            CALL r%device_enter(.FALSE.)
+            !
+            CALL z%device_enter(.FALSE.)
+            !
+            CALL p%device_enter(.FALSE.)
+            !
+            CALL Ap%device_enter(.FALSE.)
+            !
+            CALL invsqrt%device_enter(.FALSE.)
+            !
+            CALL pcg_invsqrt(nnr, dielectric%epsilon%of_r, invsqrt%of_r)
+            !
+            CALL dielectric%epsilon%device_delete()
+            !
+            CALL pcg_zero(nnr, p%of_r)
+            !
+            CALL pcg_zero(nnr, Ap%of_r)
+            !
+            !----------------------------------------------------------------------------
             ! Starting guess from new input and previous solution(s)
             !
             IF (v%lupdate) THEN
-                r%of_r = b%of_r - factsqrt%of_r * v%of_r
+                !
+                CALL pcg_residual(nnr, b%of_r, factsqrt%of_r, v%of_r, r%of_r)
                 !
                 !------------------------------------------------------------------------
                 ! Preconditioning step
                 !
-                z%of_r = r%of_r * invsqrt%of_r
+                CALL pcg_multiply(nnr, r%of_r, invsqrt%of_r, z%of_r)
                 !
                 CALL this%direct%poisson(z, z, electrolyte, semiconductor)
                 !
-                z%of_r = z%of_r * invsqrt%of_r
+                CALL pcg_scale(nnr, invsqrt%of_r, z%of_r)
                 !
-                rzold = r%scalar_product(z)
+                rzold = pcg_dot(ir_end, r%of_r, z%of_r)
+                !
+                CALL env_mp_sum(rzold, cell%dfft%comm)
+                !
+                rzold = rzold * cell%domega
                 !
                 IF (ABS(rzold) < 1.D-30) &
                     CALL io%error(routine, "Null step in gradient descent iteration", 1)
                 !
-                r%of_r = factsqrt%of_r * (v%of_r - z%of_r)
-                delta_en = r%euclidean_norm()
-                delta_qm = r%quadratic_mean()
+                CALL pcg_guess_residual(nnr, factsqrt%of_r, v%of_r, z%of_r, r%of_r)
+                !
+                delta_en = pcg_dot(ir_end, r%of_r, r%of_r)
+                !
+                CALL env_mp_sum(delta_en, cell%dfft%comm)
+                !
+                delta_qm = SQRT(delta_en / cell%nnt)
                 !
                 IF (delta_en < 1.D-02) THEN
                     !
                     IF (io%verbosity >= 1 .AND. io%lnode) &
                         WRITE (io%debug_unit, 1101) delta_en
                     !
-                    v%of_r = z%of_r
+                    CALL pcg_copy(nnr, z%of_r, v%of_r)
+                    !
                 ELSE
                     !
                     IF (io%verbosity >= 1 .AND. io%lnode) &
@@ -811,10 +834,15 @@ CONTAINS
             !
             IF (.NOT. v%lupdate) THEN
                 v%lupdate = .TRUE.
-                v%of_r = 0.D0
-                r%of_r = b%of_r
+                !
+                CALL pcg_zero(nnr, v%of_r)
+                !
+                CALL pcg_copy(nnr, b%of_r, r%of_r)
+                !
                 rzold = 0.D0
             END IF
+            !
+            CALL b%device_delete()
             !
             !----------------------------------------------------------------------------
             ! Write output table column headers
@@ -828,28 +856,6 @@ CONTAINS
                 END IF
                 !
             END IF
-            !
-            !----------------------------------------------------------------------------
-            ! The iterations run on the device when compiled with OpenACC: the fields
-            ! of the solver are placed there once, the Poisson solver and the kernels
-            ! below find them there, and so do the corrections of the direct solver.
-            !
-            nnr = cell%nnr
-            ir_end = cell%ir_end
-            !
-            CALL v%device_enter(.TRUE.)
-            !
-            CALL r%device_enter(.TRUE.)
-            !
-            CALL p%device_enter(.TRUE.)
-            !
-            CALL Ap%device_enter(.TRUE.)
-            !
-            CALL invsqrt%device_enter(.TRUE.)
-            !
-            CALL factsqrt%device_enter(.TRUE.)
-            !
-            CALL z%device_enter(.FALSE.)
             !
             !----------------------------------------------------------------------------
             ! Start gradient descent
@@ -1282,13 +1288,14 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Initialize local densities
             !
-            IF (PRESENT(dielectric)) THEN
+            ldielectric = PRESENT(dielectric)
+            !
+            IF (ldielectric) THEN
                 eps => dielectric%epsilon
                 factsqrt => dielectric%factsqrt
                 !
                 CALL invsqrt%init(cell)
                 !
-                invsqrt%of_r = 1.D0 / SQRT(eps%of_r)
             END IF
             !
             CALL r%init(cell)
@@ -1300,52 +1307,105 @@ CONTAINS
             CALL Ap%init(cell)
             !
             !----------------------------------------------------------------------------
+            ! The solver works on the device when compiled with OpenACC, as in
+            ! generalized_sqrt: the potential, the charges, the screening and the fields
+            ! of the dielectric are placed there, the work fields are created there,
+            ! and the Poisson solver, its corrections and the kernels below find them
+            ! all there.
+            !
+            nnr = cell%nnr
+            ir_end = cell%ir_end
+            !
+            CALL v%device_enter(.TRUE.)
+            !
+            CALL b%device_enter(.TRUE.)
+            !
+            CALL scr%device_enter(.TRUE.)
+            !
+            CALL r%device_enter(.FALSE.)
+            !
+            CALL z%device_enter(.FALSE.)
+            !
+            CALL p%device_enter(.FALSE.)
+            !
+            CALL Ap%device_enter(.FALSE.)
+            !
+            IF (ldielectric) THEN
+                !
+                CALL factsqrt%device_enter(.TRUE.)
+                !
+                CALL eps%device_enter(.TRUE.)
+                !
+                CALL invsqrt%device_enter(.FALSE.)
+                !
+                CALL pcg_invsqrt(nnr, eps%of_r, invsqrt%of_r)
+                !
+                CALL eps%device_delete()
+                !
+            END IF
+            !
+            CALL pcg_zero(nnr, p%of_r)
+            !
+            CALL pcg_zero(nnr, Ap%of_r)
+            !
+            !----------------------------------------------------------------------------
             ! Starting guess from new input and previous solution(s)
             !
             IF (v%lupdate) THEN
                 !
-                IF (PRESENT(dielectric)) THEN
-                    r%of_r = b%of_r - (factsqrt%of_r + scr%of_r) * v%of_r
+                IF (ldielectric) THEN
+                    !
+                    CALL pcg_residual_screened(nnr, b%of_r, factsqrt%of_r, scr%of_r, &
+                                               v%of_r, r%of_r)
+                    !
                 ELSE
-                    r%of_r = b%of_r - scr%of_r * v%of_r
+                    CALL pcg_residual(nnr, b%of_r, scr%of_r, v%of_r, r%of_r)
                 END IF
                 !
                 !------------------------------------------------------------------------
                 ! Preconditioning step
                 !
-                IF (PRESENT(dielectric)) THEN
-                    z%of_r = r%of_r * invsqrt%of_r
-                    !
-                    CALL this%direct%poisson(z, z)
-                    !
-                    z%of_r = z%of_r * invsqrt%of_r
+                IF (ldielectric) THEN
+                    CALL pcg_multiply(nnr, r%of_r, invsqrt%of_r, z%of_r)
                 ELSE
-                    z%of_r = r%of_r
-                    !
-                    CALL this%direct%poisson(z, z)
-                    !
+                    CALL pcg_copy(nnr, r%of_r, z%of_r)
                 END IF
                 !
-                rzold = r%scalar_product(z)
+                CALL this%direct%poisson(z, z)
+                !
+                IF (ldielectric) CALL pcg_scale(nnr, invsqrt%of_r, z%of_r)
+                !
+                rzold = pcg_dot(ir_end, r%of_r, z%of_r)
+                !
+                CALL env_mp_sum(rzold, cell%dfft%comm)
+                !
+                rzold = rzold * cell%domega
                 !
                 IF (ABS(rzold) < 1.D-30) &
                     CALL io%error(routine, "Null step in gradient descent iteration", 1)
                 !
-                IF (PRESENT(dielectric)) THEN
-                    r%of_r = (factsqrt%of_r + scr%of_r) * (v%of_r - z%of_r)
+                IF (ldielectric) THEN
+                    !
+                    CALL pcg_guess_residual_screened(nnr, factsqrt%of_r, scr%of_r, &
+                                                     v%of_r, z%of_r, r%of_r)
+                    !
                 ELSE
-                    r%of_r = scr%of_r * (v%of_r - z%of_r)
+                    CALL pcg_guess_residual(nnr, scr%of_r, v%of_r, z%of_r, r%of_r)
                 END IF
                 !
-                delta_en = r%euclidean_norm()
-                delta_qm = r%quadratic_mean()
+                delta_en = pcg_dot(ir_end, r%of_r, r%of_r)
+                !
+                CALL env_mp_sum(delta_en, cell%dfft%comm)
+                !
+                delta_qm = SQRT(delta_en / cell%nnt)
                 !
                 IF (delta_en < 1.D-02) THEN
                     !
                     IF (io%verbosity >= 1 .AND. io%lnode) &
                         WRITE (io%debug_unit, 1301) delta_en
                     !
-                    v%of_r = z%of_r
+                    CALL pcg_copy(nnr, z%of_r, v%of_r)
+                    !
                 ELSE
                     !
                     IF (io%verbosity >= 1 .AND. io%lnode) &
@@ -1358,10 +1418,15 @@ CONTAINS
             !
             IF (.NOT. v%lupdate) THEN
                 v%lupdate = .TRUE.
-                v%of_r = 0.D0
-                r%of_r = b%of_r
+                !
+                CALL pcg_zero(nnr, v%of_r)
+                !
+                CALL pcg_copy(nnr, b%of_r, r%of_r)
+                !
                 rzold = 0.D0
             END IF
+            !
+            CALL b%device_delete()
             !
             !----------------------------------------------------------------------------
             ! Write output table column headers
@@ -1374,27 +1439,6 @@ CONTAINS
                     WRITE (io%debug_unit, 1304)
                 END IF
                 !
-            END IF
-            !
-            !----------------------------------------------------------------------------
-            ! The iterations run on the device when compiled with OpenACC, as in
-            ! generalized_sqrt: the fields of the solver are placed there once, the
-            ! Poisson solver, its corrections and the kernels below find them there.
-            !
-            nnr = cell%nnr
-            ir_end = cell%ir_end
-            ldielectric = PRESENT(dielectric)
-            !
-            CALL v%device_enter(.TRUE.)
-            CALL r%device_enter(.TRUE.)
-            CALL p%device_enter(.TRUE.)
-            CALL Ap%device_enter(.TRUE.)
-            CALL scr%device_enter(.TRUE.)
-            CALL z%device_enter(.FALSE.)
-            !
-            IF (ldielectric) THEN
-                CALL invsqrt%device_enter(.TRUE.)
-                CALL factsqrt%device_enter(.TRUE.)
             END IF
             !
             !----------------------------------------------------------------------------
@@ -1636,6 +1680,160 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE pcg_copy
+    !------------------------------------------------------------------------------------
+    !>
+    !! a = 0
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_zero(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(OUT) :: a(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyout(a)
+        DO i = 1, n
+            a(i) = 0.D0
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_zero
+    !------------------------------------------------------------------------------------
+    !>
+    !! a = 1 / sqrt(eps)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_invsqrt(n, eps, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: eps(n)
+        !
+        REAL(DP), INTENT(OUT) :: a(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(eps) copyout(a)
+        DO i = 1, n
+            a(i) = 1.D0 / SQRT(eps(i))
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_invsqrt
+    !------------------------------------------------------------------------------------
+    !>
+    !! r = b - f * v
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_residual(n, b, f, v, r)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: b(n), f(n), v(n)
+        !
+        REAL(DP), INTENT(OUT) :: r(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(b, f, v) copyout(r)
+        DO i = 1, n
+            r(i) = b(i) - f(i) * v(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_residual
+    !------------------------------------------------------------------------------------
+    !>
+    !! r = b - (f1 + f2) * v
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_residual_screened(n, b, f1, f2, v, r)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: b(n), f1(n), f2(n), v(n)
+        !
+        REAL(DP), INTENT(OUT) :: r(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(b, f1, f2, v) copyout(r)
+        DO i = 1, n
+            r(i) = b(i) - (f1(i) + f2(i)) * v(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_residual_screened
+    !------------------------------------------------------------------------------------
+    !>
+    !! r = f * (v - z)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_guess_residual(n, f, v, z, r)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: f(n), v(n), z(n)
+        !
+        REAL(DP), INTENT(OUT) :: r(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(f, v, z) copyout(r)
+        DO i = 1, n
+            r(i) = f(i) * (v(i) - z(i))
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_guess_residual
+    !------------------------------------------------------------------------------------
+    !>
+    !! r = (f1 + f2) * (v - z)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_guess_residual_screened(n, f1, f2, v, z, r)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: f1(n), f2(n), v(n), z(n)
+        !
+        REAL(DP), INTENT(OUT) :: r(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(f1, f2, v, z) copyout(r)
+        DO i = 1, n
+            r(i) = (f1(i) + f2(i)) * (v(i) - z(i))
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_guess_residual_screened
     !------------------------------------------------------------------------------------
     !>
     !! a = a * b
