@@ -35,7 +35,7 @@ MODULE class_calculator
     !
     USE class_io, ONLY: io
     !
-    USE environ_param, ONLY: DP
+    USE environ_param, ONLY: DP, e2
     !
     USE class_environ
     USE class_setup
@@ -100,7 +100,7 @@ CONTAINS
         TYPE(environ_density) :: aux
         TYPE(environ_density) :: de_dboundary
         TYPE(environ_density) :: dedielectric
-        LOGICAL :: ldedielectric, lcharges
+        LOGICAL :: ldedielectric, lcharges, lcavdev
         !
         TYPE(environ_main), POINTER :: main
         TYPE(environ_setup), POINTER :: setup
@@ -154,6 +154,7 @@ CONTAINS
         !
         main%dvtot%of_r = 0.D0
         ldedielectric = .FALSE.
+        lcavdev = cavity_on_device(.FALSE.)
         !
         CALL aux%init(setup%system_cell)
         !
@@ -208,9 +209,18 @@ CONTAINS
                 ldedielectric = main%environment_charges%include_dielectric .AND. &
                                 ASSOCIATED(main%environment_charges%dielectric, main%static)
             !
+            !----------------------------------------------------------------------------
+            ! When the potential of the cavity is put together on the device (see
+            ! below), the contribution of the dielectric stays there for it
+            !
+            lcavdev = cavity_on_device(ldedielectric)
+            !
             IF (ldedielectric) THEN
                 !
-                CALL dedielectric%init(setup%environment_cell)
+                CALL dedielectric%init(setup%environment_cell, zero=.FALSE.)
+                ! written in full by of_potential
+                !
+                IF (lcavdev) CALL dedielectric%device_enter(.FALSE.)
                 !
                 CALL main%environment_charges%of_potential(main%velectrostatic, &
                                                            dedielectric)
@@ -246,7 +256,68 @@ CONTAINS
         !--------------------------------------------------------------------------------
         ! Compute the total potential depending on the boundary
         !
-        IF (setup%lsoftcavity) THEN
+        ! For a solvent boundary that keeps its fields on the device, with no term
+        ! other than surface, volume and dielectric, the terms are added and
+        ! multiplied by the derivative of the boundary there, and only the potential
+        ! comes to the host. Otherwise all of it is done on the host.
+        !
+        IF (setup%lsoftcavity .AND. lcavdev) THEN
+            !
+            SELECT TYPE (solvent => main%solvent)
+                !
+            TYPE IS (environ_boundary_electronic)
+                !
+                ! a field that is not used is replaced by dscaled in the call
+                !
+                ASSOCIATE (n => setup%environment_cell%nnr, &
+                           dscaled => solvent%dscaled%of_r, &
+                           v => main%vsoftcavity%of_r)
+                    !
+                    IF (setup%lsurface .AND. setup%lstatic) THEN
+                        !
+                        CALL cavity_potential_kernel(n, .TRUE., setup%lvolume, .TRUE., &
+                                                     setup%surface_tension, &
+                                                     setup%pressure, &
+                                                     solvent%dsurface%of_r, &
+                                                     dedielectric%of_r, dscaled, v)
+                        !
+                    ELSE IF (setup%lsurface) THEN
+                        !
+                        CALL cavity_potential_kernel(n, .TRUE., setup%lvolume, .FALSE., &
+                                                     setup%surface_tension, &
+                                                     setup%pressure, &
+                                                     solvent%dsurface%of_r, &
+                                                     dscaled, dscaled, v)
+                        !
+                    ELSE IF (setup%lstatic) THEN
+                        !
+                        CALL cavity_potential_kernel(n, .FALSE., setup%lvolume, .TRUE., &
+                                                     setup%surface_tension, &
+                                                     setup%pressure, dscaled, &
+                                                     dedielectric%of_r, dscaled, v)
+                        !
+                    ELSE
+                        !
+                        CALL cavity_potential_kernel(n, .FALSE., setup%lvolume, .FALSE., &
+                                                     setup%surface_tension, &
+                                                     setup%pressure, dscaled, &
+                                                     dscaled, dscaled, v)
+                        !
+                    END IF
+                    !
+                END ASSOCIATE
+                !
+            END SELECT
+            !
+            IF (ldedielectric) CALL dedielectric%device_delete()
+            !
+            CALL write_cube(main%vsoftcavity, main%system_ions)
+            !
+            CALL setup%mapping%to_small(main%vsoftcavity, aux)
+            !
+            main%dvtot%of_r = main%dvtot%of_r + aux%of_r
+            !
+        ELSE IF (setup%lsoftcavity) THEN
             main%vsoftcavity%of_r = 0.D0
             !
             CALL de_dboundary%init(setup%environment_cell)
@@ -345,7 +416,92 @@ CONTAINS
         CALL env_stop_clock('env_calc_v')
         !
         !--------------------------------------------------------------------------------
+    CONTAINS
+        !--------------------------------------------------------------------------------
+        !>
+        !! Whether the potential of the cavity can be put together on the device: the
+        !! solvent boundary is electronic and keeps its fields there, the dielectric
+        !! term (if any) was computed by of_potential (ldiel) from fields that are
+        !! there, and there is no confinement, solvent-aware or electrolyte term
+        !!
+        !--------------------------------------------------------------------------------
+        LOGICAL FUNCTION cavity_on_device(ldiel)
+            !----------------------------------------------------------------------------
+            !
+            LOGICAL, INTENT(IN) :: ldiel
+            !
+            !----------------------------------------------------------------------------
+            !
+            cavity_on_device = .FALSE.
+            !
+            IF (.NOT. (setup%lsoftcavity .AND. setup%lsoftsolvent)) RETURN
+            !
+            IF (setup%lsoftelectrolyte .OR. setup%lconfine) RETURN
+            !
+            IF (setup%lstatic) THEN
+                !
+                IF (.NOT. ldiel) RETURN
+                !
+                IF (.NOT. main%static%fields_on_device) RETURN
+                !
+            END IF
+            !
+            IF (main%solvent%solvent_aware) RETURN
+            !
+            SELECT TYPE (solvent => main%solvent)
+                !
+            TYPE IS (environ_boundary_electronic)
+                cavity_on_device = solvent%fields_on_device
+                !
+            END SELECT
+            !
+            !----------------------------------------------------------------------------
+        END FUNCTION cavity_on_device
+        !--------------------------------------------------------------------------------
     END SUBROUTINE calc_venviron
+    !------------------------------------------------------------------------------------
+    !>
+    !! Potential of the cavity for an electronic boundary, on the device:
+    !! v = (surface term + volume term - dielectric term) * dscaled, with the terms
+    !! and the order of calc_desurface_dboundary, calc_devolume_dboundary and the
+    !! subtraction of the dielectric term in calc_venviron. The fields are on the
+    !! device; only v is copied to the host.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cavity_potential_kernel(n, lsurface, lvolume, ldielectric, &
+                                       surface_tension, pressure, dsurface, de, &
+                                       dscaled, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        LOGICAL, INTENT(IN) :: lsurface, lvolume, ldielectric
+        REAL(DP), INTENT(IN) :: surface_tension, pressure
+        REAL(DP), INTENT(IN) :: dsurface(n), de(n), dscaled(n)
+        !
+        REAL(DP), INTENT(OUT) :: v(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: x
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop present(dsurface, de, dscaled) copyout(v) private(x)
+        DO i = 1, n
+            x = 0.D0
+            !
+            IF (lsurface) x = x + surface_tension * dsurface(i) * e2 / 2.D0
+            !
+            IF (lvolume) x = x + pressure * e2 / 2.D0
+            !
+            IF (ldielectric) x = x - de(i)
+            !
+            v(i) = x * dscaled(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cavity_potential_kernel
     !------------------------------------------------------------------------------------
     !>
     !! Calculates the Environ contribution to the energy. We must remove

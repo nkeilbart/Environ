@@ -285,6 +285,27 @@ potential on the host after a solver returned it must call `device_release` firs
 `calc_velectrostatic` does for the nested solvers. To switch this off, remove the
 assignment to `device_keep` in `calc_venviron` (`src/calculator.f90`).
 
+### The potential of the cavity
+
+For an electronic (SCCS) solvent boundary that keeps its fields on the device,
+`calc_venviron` puts the potential of the cavity together there
+(`cavity_potential_kernel` in `src/calculator.f90`): surface term, volume term and
+dielectric term are added and multiplied by the derivative of the boundary in one
+loop, and only the result is copied to the host. The contribution of the dielectric
+from `of_potential` stays on the device for it and is never copied to the host; the
+derivative of the surface and the derivative of the boundary are no longer synced to
+the host at every step.
+
+The kernel is used when there is no confinement, no solvent-aware correction and no
+electrolyte boundary, and the dielectric term (if any) comes from `of_potential`
+with the fields of the dielectric on the device (`cavity_on_device`). In every other
+case the original statements run on the host, as before.
+
+Against the original statements, in the same run, every element of the potential of
+the cavity (32 runs of the test suites, about 250 calls per build): identical with
+gfortran and with nvfortran on the device. To switch it off, make `cavity_on_device`
+return `.FALSE.`.
+
 ## Where the kernels of the dielectric run
 
 `dielectric_of_boundary` (`src/dielectric.f90`) is written as plain-array kernels
