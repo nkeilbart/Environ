@@ -33,6 +33,7 @@ MODULE class_solver_fixedpoint
     !------------------------------------------------------------------------------------
     !
     USE class_io, ONLY: io
+    USE env_mp, ONLY: env_mp_sum
     !
     USE environ_param, ONLY: DP, e2, K_BOLTZMANN_RY, fpi
     !
@@ -348,10 +349,10 @@ CONTAINS
         TYPE(environ_dielectric), INTENT(INOUT) :: dielectric
         TYPE(environ_semiconductor), OPTIONAL, INTENT(INOUT) :: semiconductor
         !
-        INTEGER :: i
+        INTEGER :: i, nnr, ir_end
+        LOGICAL :: lcorrections
         REAL(DP) :: total, totpol, totzero, totiter, delta_qm, delta_en
         TYPE(environ_density) :: rhozero
-        TYPE(environ_density) :: residual
         TYPE(environ_gradient) :: gradpoisson
         !
         CHARACTER(LEN=80) :: routine = 'generalized_fixedpoint'
@@ -382,7 +383,6 @@ CONTAINS
             !
             CALL rhozero%init(cell)
 
-            CALL residual%init(cell)
             !
             CALL gradpoisson%init(cell)
             !
@@ -411,22 +411,50 @@ CONTAINS
             END IF
             !
             !----------------------------------------------------------------------------
+            ! The iterations run on the device when compiled with OpenACC: the charges
+            ! and the logarithmic gradient of the dielectric are placed there once,
+            ! the Poisson solver and the kernels below find them there. The
+            ! corrections of the direct solver work on the host: when one is active
+            ! the total charge is updated on the host, and the gradient of the
+            ! potential is exchanged at every iteration instead of kept on the device.
+            !
+            nnr = cell%nnr
+            ir_end = cell%ir_end
+            lcorrections = this%direct%cores%has_corrections
+            !
+            CALL charges%device_enter(.TRUE.)
+            CALL rhozero%device_enter(.TRUE.)
+            CALL rhoiter%device_enter(.TRUE.)
+            CALL rhotot%device_enter(.FALSE.)
+            !
+            CALL device_enter_array(SIZE(dielectric%gradlog%of_r), &
+                                    dielectric%gradlog%of_r, .TRUE.)
+            !
+            IF (.NOT. lcorrections) &
+                CALL device_enter_array(SIZE(gradpoisson%of_r), gradpoisson%of_r, .FALSE.)
+            !
+            !----------------------------------------------------------------------------
             ! Start iterative algorithm
             !
             DO i = 1, maxiter
-                rhotot%of_r = charges%of_r + rhozero%of_r + rhoiter%of_r
+                !
+                CALL fp_total(nnr, charges%of_r, rhozero%of_r, rhoiter%of_r, &
+                              rhotot%of_r)
+                !
+                IF (lcorrections) CALL rhotot%device_update_host()
                 !
                 CALL this%direct%grad_poisson(rhotot, gradpoisson, electrolyte, &
                                               semiconductor)
                 !
-                CALL dielectric%gradlog%scalar_product(gradpoisson, residual)
+                CALL fp_update(nnr, ir_end, this%mix, dielectric%gradlog%of_r, &
+                               gradpoisson%of_r, rhoiter%of_r, delta_en, totiter)
                 !
-                residual%of_r = residual%of_r / fpi / e2 - rhoiter%of_r
-                rhoiter%of_r = rhoiter%of_r + this%mix * residual%of_r
+                CALL env_mp_sum(delta_en, cell%dfft%comm)
                 !
-                delta_en = residual%euclidean_norm()
-                delta_qm = residual%quadratic_mean()
-                totiter = rhoiter%integrate()
+                CALL env_mp_sum(totiter, cell%dfft%comm)
+                !
+                delta_qm = SQRT(delta_en / cell%nnt)
+                totiter = totiter * cell%domega
                 !
                 !------------------------------------------------------------------------
                 ! Print iteration results
@@ -460,6 +488,21 @@ CONTAINS
                 !
             END DO
             !
+            !----------------------------------------------------------------------------
+            ! Bring the polarization charge back to the host and release the device
+            ! copies
+            !
+            CALL rhoiter%device_copyout()
+            CALL charges%device_delete()
+            CALL rhozero%device_delete()
+            CALL rhotot%device_delete()
+            !
+            CALL device_delete_array(SIZE(dielectric%gradlog%of_r), &
+                                     dielectric%gradlog%of_r)
+            !
+            IF (.NOT. lcorrections) &
+                CALL device_delete_array(SIZE(gradpoisson%of_r), gradpoisson%of_r)
+            !
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1008) delta_en, i
             !
             !----------------------------------------------------------------------------
@@ -477,7 +520,6 @@ CONTAINS
             !
             CALL rhozero%destroy()
             !
-            CALL residual%destroy()
             !
             CALL gradpoisson%destroy()
             !
@@ -745,6 +787,100 @@ CONTAINS
     END SUBROUTINE pb_fixedpoint
     !------------------------------------------------------------------------------------
     !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                        KERNELS OF THE FIXED-POINT ITERATION
+    !
+    ! Plain-array kernels, offloaded with OpenACC. The arrays are expected to be on
+    ! the device already (see generalized_fixedpoint); if they are not, each kernel
+    ! copies what it needs. Without OpenACC they are ordinary loops.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! tot = a + b + c
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE fp_total(n, a, b, c, tot)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n), b(n), c(n)
+        !
+        REAL(DP), INTENT(OUT) :: tot(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(a, b, c) copyout(tot)
+        DO i = 1, n
+            tot(i) = a(i) + b(i) + c(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE fp_total
+    !------------------------------------------------------------------------------------
+    !>
+    !! One step of the fixed-point iteration on the polarization charge:
+    !!
+    !!     residual = gradlog . gradv / fpi / e2 - rhoiter
+    !!     rhoiter = rhoiter + mix * residual
+    !!
+    !! The scalar product is only defined on the first n points (the points owned by
+    !! this process) and is zero on the others. The residual is not stored: delta
+    !! is the sum of its squares and total the sum of the new rhoiter, both over
+    !! the first n points.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE fp_update(nnr, n, mix, gradlog, gradv, rhoiter, delta, total)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, n
+        REAL(DP), INTENT(IN) :: mix
+        REAL(DP), INTENT(IN) :: gradlog(3, nnr), gradv(3, nnr)
+        !
+        REAL(DP), INTENT(INOUT) :: rhoiter(nnr)
+        REAL(DP), INTENT(OUT) :: delta, total
+        !
+        INTEGER :: i
+        REAL(DP) :: res
+        !
+        !--------------------------------------------------------------------------------
+        !
+        delta = 0.D0
+        total = 0.D0
+        !
+        !$acc parallel loop copyin(gradlog, gradv) copy(rhoiter) private(res) &
+        !$acc & reduction(+:delta, total)
+        DO i = 1, nnr
+            !
+            IF (i <= n) THEN
+                !
+                res = gradlog(1, i) * gradv(1, i) + gradlog(2, i) * gradv(2, i) + &
+                      gradlog(3, i) * gradv(3, i)
+                !
+            ELSE
+                res = 0.D0
+            END IF
+            !
+            res = res / fpi / e2 - rhoiter(i)
+            rhoiter(i) = rhoiter(i) + mix * res
+            !
+            IF (i <= n) THEN
+                delta = delta + res * res
+                total = total + rhoiter(i)
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE fp_update
     !------------------------------------------------------------------------------------
 END MODULE class_solver_fixedpoint
 !----------------------------------------------------------------------------------------
