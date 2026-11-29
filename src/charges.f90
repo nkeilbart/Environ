@@ -209,9 +209,10 @@ CONTAINS
         !
         IMPLICIT NONE
         !
-        CLASS(environ_charges), INTENT(INOUT) :: this
+        CLASS(environ_charges), TARGET, INTENT(INOUT) :: this
         !
         REAL(DP) :: local_charge
+        TYPE(environ_density), POINTER :: electrons, ions, externals, additional
         !
         CHARACTER(LEN=80) :: routine = 'update_environ_charges'
         !
@@ -219,7 +220,14 @@ CONTAINS
         !
         this%number = 0
         this%charge = 0.D0
-        this%density%of_r = 0.D0
+        !
+        ! a component that is not included is replaced by the total, which is then
+        ! not read
+        !
+        electrons => this%density
+        ions => this%density
+        externals => this%density
+        additional => this%density
         !
         IF (this%include_electrons) THEN
             !
@@ -228,7 +236,7 @@ CONTAINS
             !
             this%number = this%number + this%electrons%number
             this%charge = this%charge + this%electrons%charge
-            this%density%of_r = this%density%of_r + this%electrons%density%of_r
+            electrons => this%electrons%density
         END IF
         !
         IF (this%include_ions) THEN
@@ -238,7 +246,7 @@ CONTAINS
             !
             this%number = this%number + this%ions%number
             this%charge = this%charge + this%ions%charge
-            this%density%of_r = this%density%of_r + this%ions%density%of_r
+            ions => this%ions%density
         END IF
         !
         IF (this%include_externals) THEN
@@ -248,7 +256,7 @@ CONTAINS
             !
             this%number = this%number + this%externals%number
             this%charge = this%charge + this%externals%charge
-            this%density%of_r = this%density%of_r + this%externals%density%of_r
+            externals => this%externals%density
         END IF
         !
         IF (this%include_additional_charges) THEN
@@ -257,8 +265,14 @@ CONTAINS
                 CALL io%error(routine, "Missing expected charge component", 1)
             !
             this%charge = this%charge + this%additional_charges%charge
-            this%density%of_r = this%density%of_r + this%additional_charges%of_r
+            additional => this%additional_charges
         END IF
+        !
+        CALL charges_sum_kernel(SIZE(this%density%of_r), this%include_electrons, &
+                                this%include_ions, this%include_externals, &
+                                this%include_additional_charges, electrons%of_r, &
+                                ions%of_r, externals%of_r, additional%of_r, &
+                                this%density%of_r)
         !
         local_charge = this%density%integrate()
         !
@@ -272,6 +286,46 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE update_environ_charges
+    !------------------------------------------------------------------------------------
+    !>
+    !! Sum of the components of the charge density in one pass over the grid: the
+    !! same additions, in the same order, as setting the density to zero and adding
+    !! one whole array after the other
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE charges_sum_kernel(n, lelectrons, lions, lexternals, ladditional, &
+                                  electrons, ions, externals, additional, rho)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        LOGICAL, INTENT(IN) :: lelectrons, lions, lexternals, ladditional
+        REAL(DP), INTENT(IN) :: electrons(*), ions(*), externals(*), additional(*)
+        !
+        REAL(DP), INTENT(OUT) :: rho(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: x
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            x = 0.D0
+            !
+            IF (lelectrons) x = x + electrons(i)
+            !
+            IF (lions) x = x + ions(i)
+            !
+            IF (lexternals) x = x + externals(i)
+            !
+            IF (ladditional) x = x + additional(i)
+            !
+            rho(i) = x
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE charges_sum_kernel
     !------------------------------------------------------------------------------------
     !>
     !!
