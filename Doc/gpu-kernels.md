@@ -86,6 +86,21 @@ component. To get the original order on the device as well, remove the
 `calc_force_fft` (`src/core_fft.f90`); the loop then runs on the host and needs
 `!$acc update host(auxg)` in front of it.
 
+### Force of a boundary that depends on the core electrons
+
+For an electronic boundary in 'full' mode with Gaussian cores,
+`calc_force_of_dboundary_dions` in `src/boundary_electronic.f90` no longer stores the
+derivative of the boundary with respect to the position of an ion on the grid. The
+gradient of the core is generated on the device, and the kernel `sccs_core_force`
+multiplies it by the derivative of the switching function and accumulates the integral
+with the derivative of the energy and the spurious force, where the original code made
+three whole-grid statements, `update_modulus`, `integrate` and three `DOT_PRODUCT`
+per ion on the host. The sums are accumulated in the loop, so they can differ from
+`DOT_PRODUCT` in the last digits; total forces of the two tests that use this mode are
+identical to the printed digits on both builds. To go back, remove the binding of
+`force_of_dboundary_dions` in `environ_boundary_electronic`: the general procedure of
+`class_boundary` is then used.
+
 ### What was compared with what
 
 Two kinds of check were made during the work, and they should not be confused:

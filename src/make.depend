@@ -18,6 +18,8 @@ boundary_electronic.o : boundary_tools.o
 boundary_electronic.o : constants.o
 boundary_electronic.o : density.o
 boundary_electronic.o : electrons.o
+boundary_electronic.o : function.o
+boundary_electronic.o : function_gaussian.o
 boundary_electronic.o : gradient.o
 boundary_electronic.o : hessian.o
 boundary_electronic.o : io.o

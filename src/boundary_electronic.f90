@@ -44,6 +44,8 @@ MODULE class_boundary_electronic
     USE environ_param, ONLY: DP
     !
     USE class_density
+    USE class_function, ONLY: func_tol
+    USE class_function_gaussian
     USE class_gradient
     USE class_hessian
     !
@@ -91,6 +93,7 @@ MODULE class_boundary_electronic
         PROCEDURE :: build => boundary_of_density
         !
         PROCEDURE :: dboundary_dions => calc_dboundary_dions
+        PROCEDURE :: force_of_dboundary_dions => calc_force_of_dboundary_dions
         !
         PROCEDURE :: printout => print_environ_boundary
         !
@@ -908,6 +911,147 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dboundary_dions
+    !------------------------------------------------------------------------------------
+    !>
+    !! Contribution to the force on ion index of an energy term with functional
+    !! derivative de_dboundary with respect to the boundary (see the general
+    !! procedure in class_boundary).
+    !!
+    !! For a boundary that depends on the core electrons of the ions ('full' mode),
+    !! with Gaussian cores, the derivative of the boundary with respect to the
+    !! position of the ion is not stored: the gradient of the core is generated on
+    !! the device and one kernel multiplies it by the derivative of the switching
+    !! function, as calc_dboundary_dions does, and accumulates the integral with
+    !! de_dboundary and the spurious force. partial is only work space, and its host
+    !! values are not updated. Every other case uses the general procedure.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_of_dboundary_dions(this, index, de_dboundary, partial, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary_electronic), INTENT(INOUT) :: this
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_density), INTENT(IN) :: de_dboundary
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: partial
+        REAL(DP), INTENT(OUT) :: force(3)
+        !
+        INTEGER :: nnr
+        LOGICAL :: lkernel
+        REAL(DP) :: spurious_force
+        !
+        !--------------------------------------------------------------------------------
+        !
+        lkernel = .FALSE.
+        !
+        IF (this%mode /= 'electronic' .AND. .NOT. this%field_aware) THEN
+            !
+            IF (index >= 1 .AND. index <= this%ions%number .AND. &
+                this%ions%core_electrons%number > 0 .AND. &
+                ASSOCIATED(this%dscaled%cell, partial%cell) .AND. &
+                ASSOCIATED(de_dboundary%cell, partial%cell)) THEN
+                !
+                SELECT TYPE (cores => this%ions%core_electrons%array)
+                    !
+                TYPE IS (environ_function_gaussian)
+                    lkernel = ABS(cores(index)%volume) >= func_tol
+                    !
+                END SELECT
+                !
+            END IF
+            !
+        END IF
+        !
+        IF (.NOT. lkernel) THEN
+            !
+            CALL this%dboundary_dions(index, partial)
+            !
+            IF (this%field_aware) CALL this%fa_dboundary_dions(index, partial)
+            !
+            force = partial%scalar_product_density(de_dboundary)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = partial%cell%nnr
+        !
+        CALL device_enter_array(3 * nnr, partial%of_r, .FALSE.)
+        !
+        CALL this%ions%core_electrons%array(index)%gradient(partial, .TRUE.)
+        !
+        CALL sccs_core_force(nnr, partial%cell%ir_end, this%dscaled%of_r, &
+                             de_dboundary%of_r, partial%of_r, spurious_force, force)
+        !
+        CALL device_delete_array(3 * nnr, partial%of_r)
+        !
+        CALL env_mp_sum(spurious_force, partial%cell%dfft%comm)
+        !
+        CALL env_mp_sum(force, partial%cell%dfft%comm)
+        !
+        spurious_force = spurious_force * partial%cell%domega
+        force = force * partial%cell%domega
+        !
+        IF (io%lnode .AND. spurious_force > 1.D-5) &
+            WRITE (io%unit, 1000) index, spurious_force
+        !
+        !--------------------------------------------------------------------------------
+        !
+1000    FORMAT(" WARNING: Unphysical forces due to core electrons are non-negligible ", /, &
+               " atom type ", I3, " is subject to a spurious force of ", F12.6)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_force_of_dboundary_dions
+    !------------------------------------------------------------------------------------
+    !>
+    !! With p = -grad * dscal (the derivative of the boundary with respect to the
+    !! position of an ion, from the gradient of its core): force(i) is the sum of
+    !! p(i) * de and spurious the sum of |p|, both over the first n points (the
+    !! points owned by this process). grad is not changed.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sccs_core_force(nnr, n, dscal, de, grad, spurious, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, n
+        REAL(DP), INTENT(IN) :: dscal(nnr), de(nnr), grad(3, nnr)
+        !
+        REAL(DP), INTENT(OUT) :: spurious, force(3)
+        !
+        INTEGER :: i
+        REAL(DP) :: p1, p2, p3, f1, f2, f3
+        !
+        !--------------------------------------------------------------------------------
+        !
+        spurious = 0.D0
+        f1 = 0.D0
+        f2 = 0.D0
+        f3 = 0.D0
+        !
+        !$acc parallel loop copyin(dscal, de, grad) private(p1, p2, p3) &
+        !$acc & reduction(+:spurious, f1, f2, f3)
+        DO i = 1, n
+            p1 = -grad(1, i) * dscal(i)
+            p2 = -grad(2, i) * dscal(i)
+            p3 = -grad(3, i) * dscal(i)
+            spurious = spurious + SQRT(p1**2 + p2**2 + p3**2)
+            f1 = f1 + p1 * de(i)
+            f2 = f2 + p2 * de(i)
+            f3 = f3 + p3 * de(i)
+        END DO
+        !
+        force(1) = f1
+        force(2) = f2
+        force(3) = f3
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sccs_core_force
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
