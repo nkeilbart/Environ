@@ -332,8 +332,15 @@ surface are computed by kernels too (`sa_fill_kernel`, `sa_d2fill_kernel`,
 of the statements they replace in the same order; on the device `EXP` and the error
 function of the filling function are those of the device. Total energies and forces of
 the `pw_solvent-aware` tests are identical to the host loops to the printed digits on
-both builds. The boundary itself (SCCS or soft spheres) still runs on the host when it
-is solvent-aware. To go back to host loops, remove the `device_enter` calls in
+both builds. A solvent-aware electronic (SCCS) boundary is itself built on the device
+as well (`boundary_of_density` in `src/boundary_electronic.f90`): its hessian is
+computed and chained there (`sccs_chain_hessian`, and the trace and surface derivative
+in `calc_dsurface` of `src/boundary.f90` when called with `on_device`), and all its
+fields are copied to the host at the end, where the correction starts from them; they
+are not kept on the device between steps. Energies and forces of the tests are again
+identical to the printed digits on both builds. To build it on the host as before, set
+`ldevice = .NOT. this%solvent_aware` in `boundary_of_density`. A solvent-aware
+soft-sphere boundary is still built on the host. To go back to host loops, remove the `device_enter` calls in
 `solvent_aware_boundary`: the kernels then copy their arguments at every call, which
 is slower than the original loops, so remove their directives as well.
 

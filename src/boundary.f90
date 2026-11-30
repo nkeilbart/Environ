@@ -1033,12 +1033,14 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE compute_boundary_derivatives_fft(this, density, hessian)
+    SUBROUTINE compute_boundary_derivatives_fft(this, density, hessian, on_device)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         TYPE(environ_density), INTENT(IN) :: density
+        LOGICAL, OPTIONAL, INTENT(IN) :: on_device
+        ! the density, the fields of the boundary and the hessian are on the device
         !
         CLASS(environ_boundary), INTENT(INOUT) :: this
         TYPE(environ_hessian), INTENT(INOUT) :: hessian
@@ -1059,7 +1061,7 @@ CONTAINS
             !
             IF (this%need_hessian) THEN
                 !
-                CALL this%calc_dsurface(density, grad, lapl, hessian, dsurf)
+                CALL this%calc_dsurface(density, grad, lapl, hessian, dsurf, on_device)
                 !
                 RETURN
                 !
@@ -1126,24 +1128,45 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE calc_dsurface(this, dens, grad, lapl, hess, dsurf)
+    SUBROUTINE calc_dsurface(this, dens, grad, lapl, hess, dsurf, on_device)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         CLASS(environ_boundary), INTENT(IN) :: this
         TYPE(environ_density), INTENT(IN) :: dens
+        LOGICAL, OPTIONAL, INTENT(IN) :: on_device
+        ! all the fields are on the device: the trace and the surface derivative are
+        ! computed there by kernels, and nothing is read or written on the host
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad
         TYPE(environ_density), INTENT(INOUT) :: lapl
         TYPE(environ_hessian), INTENT(INOUT) :: hess
         TYPE(environ_density), INTENT(INOUT) :: dsurf
         !
+        LOGICAL :: ldevice
+        !
         CHARACTER(LEN=80) :: routine = 'calc_dsurface'
         !
         !--------------------------------------------------------------------------------
         !
+        ldevice = .FALSE.
+        !
+        IF (PRESENT(on_device)) ldevice = on_device
+        !
         CALL this%cores%derivatives%hessian(dens, grad, hess)
+        !
+        IF (ldevice) THEN
+            !
+            IF (this%need_laplacian) &
+                CALL sa_trace_kernel(dens%cell%nnr, hess%of_r, lapl%of_r)
+            !
+            CALL sa_dsurface_kernel(dens%cell%nnr, dens%cell%ir_end, grad%of_r, &
+                                    hess%of_r, dsurf%of_r)
+            !
+            RETURN
+            !
+        END IF
         !
         IF (this%need_laplacian) lapl%of_r = hess%trace()
         !
@@ -1574,6 +1597,32 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE sa_modulus_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Laplacian as the trace of the hessian, as environ_hessian%trace
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_trace_kernel(n, hess, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: hess(3, 3, n)
+        !
+        REAL(DP), INTENT(OUT) :: lapl(n)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(hess) copyout(lapl)
+        DO k = 1, n
+            lapl(k) = hess(1, 1, k) + hess(2, 2, k) + hess(3, 3, k)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_trace_kernel
     !------------------------------------------------------------------------------------
     !>
     !! Derivative of the surface from the gradient and the hessian of the interface,

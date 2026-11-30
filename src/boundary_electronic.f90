@@ -370,8 +370,7 @@ CONTAINS
         TYPE(environ_density), POINTER :: denloc
         TYPE(environ_hessian), POINTER :: hessloc
         !
-        INTEGER :: i, j
-        LOGICAL :: ldevice, lcopy, lsurface, lkeep, lprint
+        LOGICAL :: ldevice, lcopy, lsurface, lhessian, lkeep, lprint
         !
         CHARACTER(LEN=80) :: routine = 'boundary_of_density'
         !
@@ -404,18 +403,20 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            ! With OpenACC the boundary is built on the device, unless it is solvent
-            ! aware (that path needs the hessian and still works on the host): the
-            ! density and the fields of the boundary are placed there for the
-            ! duration of this routine, so that the kernels below and the FFT
-            ! derivatives do not copy them at every step. Fields that are only
-            ! written up to ir_end keep their values beyond it.
+            ! With OpenACC the boundary is built on the device: the density and the
+            ! fields of the boundary are placed there for the duration of this
+            ! routine, so that the kernels below and the FFT derivatives do not copy
+            ! them at every step. Fields that are only written up to ir_end keep
+            ! their values beyond it.
             !
             ! When the hessian is only needed for the surface derivative, the latter
-            ! is computed by the core without building the hessian on the host.
+            ! is computed by the core without building the hessian on the host. A
+            ! solvent-aware boundary needs the hessian itself (lhessian): it is built
+            ! on the device as well and copied to the host at the end.
             !
-            ldevice = .NOT. this%solvent_aware
+            ldevice = .TRUE.
             lsurface = this%need_hessian .AND. .NOT. this%solvent_aware
+            lhessian = this%need_hessian .AND. this%solvent_aware
             lcopy = cell%ir_end < cell%nnr
             !
             !----------------------------------------------------------------------------
@@ -423,7 +424,8 @@ CONTAINS
             ! (lkeep): they are placed on it at the first call, and at the end they
             ! are not copied back but marked as out of date on the host, to be copied
             ! when and if host code asks for them. When whole fields are printed the
-            ! host copies are kept current as before.
+            ! host copies are kept current as before, and so they are for a
+            ! solvent-aware boundary, whose correction starts from the host fields.
             !
             ! Only the owner of the solvent boundary reads its fields on the device
             ! (keep_fields). The boundary of an electrolyte is read on the host, and
@@ -431,7 +433,8 @@ CONTAINS
             ! The second derivative of the switching function is only used here.
             !
             lprint = io%verbosity >= 3
-            lkeep = ldevice .AND. this%keep_fields .AND. .NOT. lprint
+            lkeep = ldevice .AND. this%keep_fields .AND. .NOT. lprint .AND. &
+                    .NOT. this%solvent_aware
             !
             IF (ldevice) THEN
                 !
@@ -456,7 +459,11 @@ CONTAINS
                     IF (this%need_laplacian) &
                         CALL device_enter_array(cell%nnr, lapl%of_r, .FALSE.)
                     !
-                    IF (lsurface) CALL device_enter_array(cell%nnr, dsurf%of_r, lcopy)
+                    IF (lsurface .OR. lhessian) &
+                        CALL device_enter_array(cell%nnr, dsurf%of_r, lcopy)
+                    !
+                    IF (lhessian) &
+                        CALL device_enter_array(9 * cell%nnr, this%hessian%of_r, .FALSE.)
                     !
                 END IF
                 !
@@ -483,7 +490,7 @@ CONTAINS
                     END IF
                     !
                 ELSE
-                    CALL this%compute_boundary_derivatives_fft(scal, hessloc)
+                    CALL this%compute_boundary_derivatives_fft(scal, hessloc, ldevice)
                 END IF
                 !
             CASE ('chain')
@@ -497,31 +504,15 @@ CONTAINS
                     END IF
                     !
                 ELSE
-                    CALL this%compute_boundary_derivatives_fft(denloc, hessloc)
+                    CALL this%compute_boundary_derivatives_fft(denloc, hessloc, ldevice)
                 END IF
                 !
                 !------------------------------------------------------------------------
                 ! Apply chain rule
                 !
-                IF (this%need_hessian) THEN
-                    !
-                    IF (this%solvent_aware) THEN
-                        !
-                        DO i = 1, 3
-                            !
-                            DO j = 1, 3
-                                !
-                                hessloc%of_r(i, j, :) = &
-                                    hessloc%of_r(i, j, :) * dscal%of_r + &
-                                    grad%of_r(i, :) * grad%of_r(j, :) * d2scal%of_r
-                                !
-                            END DO
-                            !
-                        END DO
-                        !
-                    END IF
-                    !
-                END IF
+                IF (lhessian) &
+                    CALL sccs_chain_hessian(ldevice, cell%nnr, dscal%of_r, d2scal%of_r, &
+                                            grad%of_r, hessloc%of_r)
                 !
                 IF (this%need_laplacian) &
                     CALL sccs_chain_laplacian(ldevice, cell%nnr, dscal%of_r, &
@@ -584,15 +575,21 @@ CONTAINS
                     !
                     IF (this%need_gradient) THEN
                         !
-                        CALL release(3 * cell%nnr, grad%of_r)
+                        CALL release(3 * cell%nnr, grad%of_r, this%solvent_aware)
                         !
                         CALL release(cell%nnr, grad%modulus%of_r)
                         !
                     END IF
                     !
-                    IF (this%need_laplacian) CALL release(cell%nnr, lapl%of_r)
+                    IF (this%need_laplacian) &
+                        CALL release(cell%nnr, lapl%of_r, this%solvent_aware)
                     !
-                    IF (lsurface) CALL device_copyout_array(cell%nnr, dsurf%of_r)
+                    IF (lsurface .OR. lhessian) &
+                        CALL device_copyout_array(cell%nnr, dsurf%of_r)
+                    !
+                    IF (lhessian) &
+                        CALL device_copyout_array(9 * cell%nnr, this%hessian%of_r)
+                    !
                 END IF
                 !
             END IF
@@ -603,20 +600,28 @@ CONTAINS
     CONTAINS
         !--------------------------------------------------------------------------------
         !>
-        !! Removes a field from the device, copying it back only to be printed
+        !! Removes a field from the device, copying it back if it is printed or if
+        !! the caller asks for it
         !!
         !--------------------------------------------------------------------------------
-        SUBROUTINE release(n, a)
+        SUBROUTINE release(n, a, lhost)
             !----------------------------------------------------------------------------
             !
             IMPLICIT NONE
             !
             INTEGER, INTENT(IN) :: n
+            LOGICAL, OPTIONAL, INTENT(IN) :: lhost
             REAL(DP), INTENT(INOUT) :: a(n)
+            !
+            LOGICAL :: lcopyout
             !
             !----------------------------------------------------------------------------
             !
-            IF (lprint) THEN
+            lcopyout = lprint
+            !
+            IF (PRESENT(lhost)) lcopyout = lcopyout .OR. lhost
+            !
+            IF (lcopyout) THEN
                 CALL device_copyout_array(n, a)
             ELSE
                 CALL device_delete_array(n, a)
@@ -704,6 +709,47 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE sccs_chain_laplacian
+    !------------------------------------------------------------------------------------
+    !>
+    !! Chain rule for the hessian: on entry grad and hess are the derivatives of the
+    !! density, on exit hess is the hessian of the switching function,
+    !! hess(i,j) = hess(i,j) * dscal + grad(i) * grad(j) * d2scal
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sccs_chain_hessian(on_device, n, dscal, d2scal, grad, hess)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        LOGICAL, INTENT(IN) :: on_device
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: dscal(n), d2scal(n), grad(3, n)
+        !
+        REAL(DP), INTENT(INOUT) :: hess(3, 3, n)
+        !
+        INTEGER :: i, j, k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop collapse(3) if(on_device) copyin(dscal, d2scal, grad) &
+        !$acc & copy(hess)
+        DO k = 1, n
+            !
+            DO j = 1, 3
+                !
+                DO i = 1, 3
+                    !
+                    hess(i, j, k) = hess(i, j, k) * dscal(k) + &
+                                    grad(i, k) * grad(j, k) * d2scal(k)
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sccs_chain_hessian
     !------------------------------------------------------------------------------------
     !>
     !! Chain rule for the gradient: grad = grad * dscal
