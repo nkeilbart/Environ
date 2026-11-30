@@ -325,6 +325,33 @@ kinds of boundary): within 1e-15 relative with gfortran and 2e-15 with nvfortran
 loops evaluate the same expressions point by point, which lets the compiler combine
 operations that were in separate array statements.
 
+## Newton step of the Poisson-Boltzmann solver
+
+`pb_newton` (`src/solver_newton.f90`) computed the electrolyte charge and the
+screening of the next step with about fifteen whole-array statements per ion type and
+three work fields, on the host, between two inner solves that run on the device.
+`newton_update_kernel` does the same operations point by point, in the same order, in
+one loop, and `newton_total_kernel` forms the charge of the linearized problem. The
+charges, the interface function of the electrolyte, the electrolyte charge and the
+copy of the previous potential stay on the device for the whole iteration; the total
+charge and the screening are copied to the host, where the inner solver reads them.
+
+What differs from the original statements:
+
+- The residual `v - vold` is not stored. Its sum of squares and the integral of the
+  electrolyte charge are accumulated in the loop instead of by `DOT_PRODUCT` and
+  `SUM`, so they can differ in the last digits. They decide when the iteration stops
+  and are printed; they do not enter the potential.
+- On the device `EXP` and the power of the Boltzmann factor are those of the device.
+
+Measured on the `pw_electrolyte` system with `electrolyte_linearized = .false.`
+(120^3 grid, with and without a maximum concentration, 12 and 27 inner solves): total
+energy, total force and the number of Newton steps of every solve are identical to
+the original statements to the printed digits with gfortran and with nvfortran on the
+device; the printed accuracy of one solve of four differs in the second digit with
+nvfortran (8.8e-9 and 9.0e-9) and in none with gfortran. To go back, restore the
+loop body of `pb_newton` from the commit before this section was added.
+
 ## Field-aware boundary: what is restructured and what is not
 
 Of the four routines of the field-aware ionic boundary (`src/boundary_ionic.f90`),
