@@ -387,11 +387,11 @@ CONTAINS
             ! the boundary and its derivatives are accumulated sphere by sphere on the
             ! boxes of grid points that the spheres reach (erfc_product_boundary),
             ! without a hessian on the host. Solvent-aware boundaries need that
-            ! hessian and use the original procedure.
+            ! hessian: erfc_product_boundary returns it to them.
             !
             lproduct = .FALSE.
             !
-            IF (this%derivatives_method == 'lowmem' .AND. .NOT. this%solvent_aware) THEN
+            IF (this%derivatives_method == 'lowmem') THEN
                 !
                 SELECT TYPE (spheres => this%soft_spheres%array)
                     !
@@ -402,11 +402,11 @@ CONTAINS
                 !
             END IF
             !
-            IF (nh .AND. .NOT. lproduct) THEN
+            IF (nh) THEN
                 !
                 IF (this%solvent_aware) THEN
                     hess => this%hessian
-                ELSE
+                ELSE IF (.NOT. lproduct) THEN
                     ALLOCATE (hess)
                     !
                     CALL hess%init(cell)
@@ -427,7 +427,19 @@ CONTAINS
                     !
                 TYPE IS (environ_function_erfc)
                     !
-                    IF (nh .AND. nl) THEN
+                    IF (nh .AND. nl .AND. this%solvent_aware) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, lapl%of_r, dsurf%of_r, &
+                                                   hess%of_r)
+                        !
+                    ELSE IF (nh .AND. this%solvent_aware) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, dsurf=dsurf%of_r, &
+                                                   hess=hess%of_r)
+                        !
+                    ELSE IF (nh .AND. nl) THEN
                         !
                         CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
                                                    grad%of_r, lapl%of_r, dsurf%of_r)

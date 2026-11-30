@@ -344,7 +344,12 @@ and copies the corrected fields to the host. To switch the hand-over off, set `l
 to `.FALSE.` in `boundary_of_density`. Energies and forces of the tests are again
 identical to the printed digits on both builds. To build it on the host as before, set
 `ldevice = .NOT. this%solvent_aware` in `boundary_of_density`. A solvent-aware
-soft-sphere boundary is still built on the host. To go back to host loops, remove the `device_enter` calls in
+soft-sphere boundary with the 'lowmem' derivatives is built sphere by sphere on boxes
+of grid points like the other soft-sphere boundaries (`erfc_product_boundary`, which
+returns the hessian of the product to it); energies and forces of its test are
+identical to the original procedure to the printed digits on both builds. To go back,
+restore `.AND. .NOT. this%solvent_aware` in the test of `boundary_of_functions`
+(`src/boundary_ionic.f90`) that selects the product. To go back to host loops, remove the `device_enter` calls in
 `solvent_aware_boundary`: the kernels then copy their arguments at every call, which
 is slower than the original loops, so remove their directives as well.
 
