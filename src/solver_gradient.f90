@@ -752,10 +752,14 @@ CONTAINS
             ! the charges and the fields of the dielectric are placed there (the latter
             ! are found there if the dielectric keeps them on the device), the work
             ! fields are created there, and the Poisson solver, its corrections and
-            ! the kernels below find them all there.
+            ! the kernels below find them all there. A copy of the potential that an
+            ! earlier solve left on the device is removed first: a nested solver calls
+            ! this one several times, and the host values are the current ones.
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
+            !
+            CALL v%device_release()
             !
             CALL v%device_enter(.TRUE.)
             !
@@ -1320,10 +1324,14 @@ CONTAINS
             ! generalized_sqrt: the potential, the charges, the screening and the fields
             ! of the dielectric are placed there, the work fields are created there,
             ! and the Poisson solver, its corrections and the kernels below find them
-            ! all there.
+            ! all there. A copy of the potential that an earlier solve left on the device
+            ! is removed first: a nested solver calls this one several times, and the
+            ! host values are the current ones.
             !
             nnr = cell%nnr
             ir_end = cell%ir_end
+            !
+            CALL v%device_release()
             !
             CALL v%device_enter(.TRUE.)
             !
