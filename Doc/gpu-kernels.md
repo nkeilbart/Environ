@@ -425,6 +425,23 @@ routines can be restructured like the other two: every term of
 lives on the box of that sphere, and the hessian of the potential of a smeared ion,
 which is now transformed once for every pair of ions, only depends on one of them.
 
+## Peak memory of the CPU build
+
+With the kernels the CPU build reports a higher peak memory on an SCCS run with a
+surface term (32 water molecules (96 atoms), 108x108x160 grid, 4 ranks: 2641 MB before the
+kernels, 2763 MB after), although no array was added. The difference is freed memory
+that the C library keeps on its heap, not memory in use: with a fixed threshold for
+separate mappings (`MALLOC_MMAP_THRESHOLD_=131072` in the environment) the same
+binary peaks at 2614 MB, below the original code, at the price of 15% more run time.
+
+The trigger was the work array of `calc_dsurface_fft` with the six components of the
+hessian (22 MB per rank here): glibc raises the size up to which it serves requests
+from the heap to the largest block freed so far, up to 32 MB, and the hessian of nine
+components that the original code allocated was above that limit. The work array is
+now two arrays of three components, the size of a gradient, which brings the peak to
+2724 MB. The remaining 83 MB are the same effect from the other work arrays and
+depend on the grid size; they were not pursued.
+
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by
