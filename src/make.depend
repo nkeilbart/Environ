@@ -32,6 +32,7 @@ boundary_ionic.o : constants.o
 boundary_ionic.o : density.o
 boundary_ionic.o : electrons.o
 boundary_ionic.o : function_erfc.o
+boundary_ionic.o : function_gaussian.o
 boundary_ionic.o : functions.o
 boundary_ionic.o : gradient.o
 boundary_ionic.o : hessian.o

@@ -412,12 +412,22 @@ relative with gfortran and 5e-15 with nvfortran, its density derivative within 9
 and 4e-16 on every grid point.
 
 The two routines of the forces, `calc_ion_field_partial` and
-`calc_field_aware_dboundary_dions`, are **left as they were, on purpose**. They still
-generate every sphere over the whole grid and keep one array per ion; on the
-field-aware test (3 atoms, 144^3 grid) they take about 2.1 s of a 4.8 s run on the
-GPU build.
+`calc_field_aware_dboundary_dions`, keep the algorithm of the original code: they
+still generate every sphere over the whole grid and keep one array per ion, and their
+cost grows with the square to the cube of the number of ions. Only the heaviest part
+of `calc_ion_field_partial` was moved, without changing what is computed: for every
+pair of ions the hessian of the potential of the smeared ion, the hessian of the soft
+sphere and their integrals stay on the device (`fa_hessian_flux`), work fields that
+are written in full are not set to zero, and the flux of each sphere, which was
+integrated but never used, is not computed. The integrals are accumulated in the loop
+instead of by `DOT_PRODUCT`. On the field-aware test (3 atoms, 144^3 grid) the forces
+are identical to the original code to the eight printed digits on both builds, and the
+time in `calc_fenviron` on the GPU build went from 2.17 s to 1.40 s; about half of
+what is left is `calc_field_aware_dboundary_dions`, which runs on the host as before
+(the derivative of an error function with respect to its width has no kernel).
 
-The reason is that the forces they produce do not agree with the energy. Finite
+The routines were not restructured further because the forces they produce do not
+agree with the energy. Finite
 differences on the molecule of `tests/pw_field-aware` (`pw.in` with `fa-ss.in`), SCF
 converged to 1e-10, GPU build, atom 1 displaced by +-0.01 bohr:
 
@@ -446,7 +456,8 @@ corrected expression has been derived or tested:
   `field_max`) that term is zero and the contribution of the boundary to the force
   vanishes.
 
-Nothing was changed in these routines: the behaviour is the one of the original code.
+The expressions of these routines were not changed: the behaviour is the one of the
+original code.
 To repeat the check, run the test input with `conv_thr = 1.D-10` at the original
 positions and with the x (or y) coordinate of the first atom changed by +0.01 and
 -0.01 bohr, and compare `-(E(+) - E(-)) / 0.02` with the force printed for that atom;
