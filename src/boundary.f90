@@ -121,6 +121,12 @@ MODULE class_boundary
         ! Components needed for solvent-aware boundary
         !
         LOGICAL :: solvent_aware = .FALSE.
+        !
+        LOGICAL :: sa_handover = .FALSE.
+        ! the build left the interface function and its derivatives on the device,
+        ! with host copies that are out of date, for solvent_aware_boundary (which
+        ! copies them to the host and removes them from the device)
+        !
         TYPE(environ_function_erfc) :: solvent_probe
         REAL(DP) :: filling_threshold, filling_spread
         !
@@ -771,7 +777,7 @@ CONTAINS
         !
         CLASS(environ_boundary), INTENT(INOUT) :: this
         !
-        LOGICAL :: ld2, lconv
+        LOGICAL :: ld2, lconv, lhand
         TYPE(environ_density) :: fillfrac
         TYPE(environ_density) :: d2fill
         !
@@ -813,7 +819,26 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Step 0: save local interface function for later use
             !
-            loc%of_r = scal%of_r
+            ! (if the build handed its fields over on the device, the copy is made
+            ! there and brought to the host, where the host copy of scal is not valid)
+            !
+            lhand = this%sa_handover
+            this%sa_handover = .FALSE.
+            !
+            IF (lhand) THEN
+                !
+                CALL loc%device_enter(.FALSE.)
+                !
+                CALL sa_copy_kernel(cell%nnr, scal%of_r, loc%of_r)
+                !
+                CALL loc%device_update_host()
+                !
+            ELSE
+                loc%of_r = scal%of_r
+                !
+                CALL loc%device_enter(.TRUE.)
+                !
+            END IF
             !
             !----------------------------------------------------------------------------
             ! Step 1: compute the convolution function,
@@ -827,9 +852,8 @@ CONTAINS
             ! With OpenACC the local interface, the probe, the filling function and
             ! (below) the derivatives are placed on the device for the rest of this
             ! routine: the convolutions and the kernels find them there. The fields
-            ! of the boundary are on the host on entry and are copied back at the end.
-            !
-            CALL loc%device_enter(.TRUE.)
+            ! of the boundary are on the host on entry, unless the build handed them
+            ! over on the device (lhand), and are copied back at the end.
             !
             CALL probe%device_enter(.TRUE.)
             !
@@ -864,6 +888,8 @@ CONTAINS
             !
             CALL sa_interface_kernel(cell%nnr, loc%of_r, fill%of_r, scal%of_r)
             !
+            IF (lhand) CALL scal%device_copyout()
+            !
             !----------------------------------------------------------------------------
             ! Step 5: compute boundary derivatives, if needed
             !
@@ -880,6 +906,22 @@ CONTAINS
                 CALL probe%device_delete()
                 !
                 IF (ld2) CALL d2fill%device_delete()
+                !
+                IF (lhand) THEN ! the derivatives are recomputed from the interface
+                    !
+                    IF (ng) CALL device_delete_array(SIZE(grad%of_r), grad%of_r)
+                    !
+                    IF (nl) CALL lapl%device_delete()
+                    !
+                    IF (nh) THEN
+                        !
+                        CALL device_delete_array(SIZE(hess%of_r), hess%of_r)
+                        !
+                        CALL dsurf%device_copyout()
+                        !
+                    END IF
+                    !
+                END IF
                 !
                 IF (ng .AND. .NOT. nh) CALL derivatives%gradient(scal, grad)
                 !
@@ -904,7 +946,8 @@ CONTAINS
                 !
                 IF (ng) THEN
                     !
-                    CALL device_enter_array(SIZE(grad%of_r), grad%of_r, .TRUE.)
+                    IF (.NOT. lhand) &
+                        CALL device_enter_array(SIZE(grad%of_r), grad%of_r, .TRUE.)
                     !
                     CALL device_enter_array(SIZE(gradloc%of_r), gradloc%of_r, .NOT. lconv)
                     !
@@ -914,7 +957,7 @@ CONTAINS
                 !
                 IF (nl) THEN
                     !
-                    CALL lapl%device_enter(.TRUE.)
+                    IF (.NOT. lhand) CALL lapl%device_enter(.TRUE.)
                     !
                     CALL laplloc%device_enter(.FALSE.)
                     !
@@ -922,11 +965,12 @@ CONTAINS
                 !
                 IF (nh) THEN
                     !
-                    CALL device_enter_array(SIZE(hess%of_r), hess%of_r, .TRUE.)
+                    IF (.NOT. lhand) &
+                        CALL device_enter_array(SIZE(hess%of_r), hess%of_r, .TRUE.)
                     !
                     CALL device_enter_array(SIZE(hessloc%of_r), hessloc%of_r, .FALSE.)
                     !
-                    CALL dsurf%device_enter(.TRUE.)
+                    IF (.NOT. lhand) CALL dsurf%device_enter(.TRUE.)
                     !
                 END IF
                 !
@@ -1597,6 +1641,32 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE sa_modulus_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! c = a
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_copy_kernel(n, a, c)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        REAL(DP), INTENT(OUT) :: c(n)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(a) copyout(c)
+        DO k = 1, n
+            c(k) = a(k)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_copy_kernel
     !------------------------------------------------------------------------------------
     !>
     !! Laplacian as the trace of the hessian, as environ_hessian%trace

@@ -370,7 +370,7 @@ CONTAINS
         TYPE(environ_density), POINTER :: denloc
         TYPE(environ_hessian), POINTER :: hessloc
         !
-        LOGICAL :: ldevice, lcopy, lsurface, lhessian, lkeep, lprint
+        LOGICAL :: ldevice, lcopy, lsurface, lhessian, lkeep, lhand, lprint
         !
         CHARACTER(LEN=80) :: routine = 'boundary_of_density'
         !
@@ -569,25 +569,37 @@ CONTAINS
                     IF (lsurface) CALL dsurf%device_mark_stale()
                     !
                 ELSE
-                    CALL device_copyout_array(cell%nnr, scal%of_r)
+                    !
+                    !--------------------------------------------------------------------
+                    ! A solvent-aware boundary is corrected by solvent_aware_boundary
+                    ! right after this routine (see update): the interface function
+                    ! and its derivatives are handed over to it on the device instead
+                    ! of being copied to the host here and back to the device there.
+                    !
+                    lhand = this%solvent_aware .AND. .NOT. PRESENT(density)
+                    !
+                    this%sa_handover = lhand
+                    !
+                    IF (.NOT. lhand) CALL device_copyout_array(cell%nnr, scal%of_r)
                     !
                     CALL device_copyout_array(cell%nnr, dscal%of_r)
                     !
                     IF (this%need_gradient) THEN
                         !
-                        CALL release(3 * cell%nnr, grad%of_r, this%solvent_aware)
+                        IF (.NOT. lhand) &
+                            CALL release(3 * cell%nnr, grad%of_r, this%solvent_aware)
                         !
                         CALL release(cell%nnr, grad%modulus%of_r)
                         !
                     END IF
                     !
-                    IF (this%need_laplacian) &
+                    IF (this%need_laplacian .AND. .NOT. lhand) &
                         CALL release(cell%nnr, lapl%of_r, this%solvent_aware)
                     !
-                    IF (lsurface .OR. lhessian) &
+                    IF ((lsurface .OR. lhessian) .AND. .NOT. lhand) &
                         CALL device_copyout_array(cell%nnr, dsurf%of_r)
                     !
-                    IF (lhessian) &
+                    IF (lhessian .AND. .NOT. lhand) &
                         CALL device_copyout_array(9 * cell%nnr, this%hessian%of_r)
                     !
                 END IF

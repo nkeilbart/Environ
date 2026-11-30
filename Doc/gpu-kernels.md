@@ -336,8 +336,12 @@ both builds. A solvent-aware electronic (SCCS) boundary is itself built on the d
 as well (`boundary_of_density` in `src/boundary_electronic.f90`): its hessian is
 computed and chained there (`sccs_chain_hessian`, and the trace and surface derivative
 in `calc_dsurface` of `src/boundary.f90` when called with `on_device`), and all its
-fields are copied to the host at the end, where the correction starts from them; they
-are not kept on the device between steps. Energies and forces of the tests are again
+fields are brought to the host at the end of the step; they are not kept on the device
+between steps. The interface function, its gradient, laplacian, hessian and surface
+derivative are not copied to the host by the build: it sets `sa_handover`, and
+`solvent_aware_boundary`, which `update` calls right after it, finds them on the device
+and copies the corrected fields to the host. To switch the hand-over off, set `lhand`
+to `.FALSE.` in `boundary_of_density`. Energies and forces of the tests are again
 identical to the printed digits on both builds. To build it on the host as before, set
 `ldevice = .NOT. this%solvent_aware` in `boundary_of_density`. A solvent-aware
 soft-sphere boundary is still built on the host. To go back to host loops, remove the `device_enter` calls in
