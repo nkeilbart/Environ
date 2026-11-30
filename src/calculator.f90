@@ -100,7 +100,7 @@ CONTAINS
         TYPE(environ_density) :: aux
         TYPE(environ_density) :: de_dboundary
         TYPE(environ_density) :: dedielectric
-        LOGICAL :: ldedielectric, lcharges, lcavdev
+        LOGICAL :: ldedielectric, lcharges, lcavdev, lsame
         !
         TYPE(environ_main), POINTER :: main
         TYPE(environ_setup), POINTER :: setup
@@ -152,11 +152,21 @@ CONTAINS
         !--------------------------------------------------------------------------------
         ! If updating, calculate new potentials
         !
-        main%dvtot%of_r = 0.D0
+        ! When the system cell and the environment cell are the same, mapping a
+        ! potential to the system cell is a copy (lsame): the terms are then added to
+        ! the total directly, without the copy and its work field. With an
+        ! electrostatic term the total is first assigned, not added to, and does not
+        ! need to be set to zero.
+        !
+        lsame = ASSOCIATED(setup%mapping%large, setup%mapping%small)
+        !
+        IF (.NOT. setup%lelectrostatic) main%dvtot%of_r = 0.D0
+        !
         ldedielectric = .FALSE.
         lcavdev = cavity_on_device(.FALSE.)
         !
-        CALL aux%init(setup%system_cell)
+        IF (.NOT. lsame) CALL aux%init(setup%system_cell, zero=.FALSE.)
+        ! written in full by the mapping
         !
         !--------------------------------------------------------------------------------
         ! If any form of electrostatic embedding is present, calculate its contribution
@@ -193,9 +203,14 @@ CONTAINS
             !
             CALL write_cube(main%velectrostatic, main%system_ions)
             !
-            CALL setup%mapping%to_small(main%velectrostatic, aux)
-            !
-            main%dvtot%of_r = aux%of_r - main%vreference%of_r
+            IF (lsame) THEN
+                main%dvtot%of_r = main%velectrostatic%of_r - main%vreference%of_r
+            ELSE
+                !
+                CALL setup%mapping%to_small(main%velectrostatic, aux)
+                !
+                main%dvtot%of_r = aux%of_r - main%vreference%of_r
+            END IF
             !
             !----------------------------------------------------------------------------
             ! The polarization charge and the contribution of the dielectric to the
@@ -248,9 +263,15 @@ CONTAINS
             !
             CALL write_cube(main%vconfine, main%system_ions)
             !
-            CALL setup%mapping%to_small(main%vconfine, aux)
+            IF (lsame) THEN
+                main%dvtot%of_r = main%dvtot%of_r + main%vconfine%of_r
+            ELSE
+                !
+                CALL setup%mapping%to_small(main%vconfine, aux)
+                !
+                main%dvtot%of_r = main%dvtot%of_r + aux%of_r
+            END IF
             !
-            main%dvtot%of_r = main%dvtot%of_r + aux%of_r
         END IF
         !
         !--------------------------------------------------------------------------------
@@ -313,9 +334,14 @@ CONTAINS
             !
             CALL write_cube(main%vsoftcavity, main%system_ions)
             !
-            CALL setup%mapping%to_small(main%vsoftcavity, aux)
-            !
-            main%dvtot%of_r = main%dvtot%of_r + aux%of_r
+            IF (lsame) THEN
+                main%dvtot%of_r = main%dvtot%of_r + main%vsoftcavity%of_r
+            ELSE
+                !
+                CALL setup%mapping%to_small(main%vsoftcavity, aux)
+                !
+                main%dvtot%of_r = main%dvtot%of_r + aux%of_r
+            END IF
             !
         ELSE IF (setup%lsoftcavity) THEN
             main%vsoftcavity%of_r = 0.D0
@@ -397,15 +423,20 @@ CONTAINS
             !
             CALL write_cube(main%vsoftcavity, main%system_ions)
             !
-            CALL setup%mapping%to_small(main%vsoftcavity, aux)
-            !
-            main%dvtot%of_r = main%dvtot%of_r + aux%of_r
+            IF (lsame) THEN
+                main%dvtot%of_r = main%dvtot%of_r + main%vsoftcavity%of_r
+            ELSE
+                !
+                CALL setup%mapping%to_small(main%vsoftcavity, aux)
+                !
+                main%dvtot%of_r = main%dvtot%of_r + aux%of_r
+            END IF
             !
             CALL de_dboundary%destroy()
             !
         END IF
         !
-        CALL aux%destroy()
+        IF (.NOT. lsame) CALL aux%destroy()
         !
         IF (ldedielectric) CALL dedielectric%destroy()
         IF (main%setup%lsmearedions)  &
