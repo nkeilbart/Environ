@@ -319,9 +319,23 @@ device and back at every call costs more than the loops. For 32 water molecules 
 108x108x160 grid: 19 ms per call offloaded with copies, 9 ms as host loops, 32 ms
 before the kernels.
 
-The same holds for the kernels that update the derivatives of the solvent-aware
-interface (`sa_*_kernel` in `src/boundary.f90`): against the original statements, in
-the same run, identical with gfortran and within 1e-16 relative with nvfortran.
+The kernels that update the derivatives of the solvent-aware interface
+(`sa_*_kernel` in `src/boundary.f90`) were host loops for the same reason: against the
+original statements, in the same run, identical with gfortran and within 1e-16
+relative with nvfortran. They are now offloaded, because `solvent_aware_boundary`
+places everything it works on (local interface, probe, filling function, derivatives
+of the interface and of the convolution) on the device once, for its duration, and
+copies the fields of the boundary back at the end. The filling function, the
+interface, the modulus of the gradient of the convolution and the derivative of the
+surface are computed by kernels too (`sa_fill_kernel`, `sa_d2fill_kernel`,
+`sa_interface_kernel`, `sa_modulus_kernel`, `sa_dsurface_kernel`), with the operations
+of the statements they replace in the same order; on the device `EXP` and the error
+function of the filling function are those of the device. Total energies and forces of
+the `pw_solvent-aware` tests are identical to the host loops to the printed digits on
+both builds. The boundary itself (SCCS or soft spheres) still runs on the host when it
+is solvent-aware. To go back to host loops, remove the `device_enter` calls in
+`solvent_aware_boundary`: the kernels then copy their arguments at every call, which
+is slower than the original loops, so remove their directives as well.
 
 Against the original whole-array expressions, in the same run, every element of every
 field (42 runs of the test suites with a dielectric, uniform and with regions, both

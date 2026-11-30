@@ -771,7 +771,7 @@ CONTAINS
         !
         CLASS(environ_boundary), INTENT(INOUT) :: this
         !
-        INTEGER :: i, j
+        LOGICAL :: ld2, lconv
         TYPE(environ_density) :: fillfrac
         TYPE(environ_density) :: d2fill
         !
@@ -803,9 +803,12 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            CALL fillfrac%init(cell)
+            ld2 = nl .OR. nh .AND. deriv_method /= 'fft'
             !
-            IF (nl .OR. nh .AND. deriv_method /= 'fft') CALL d2fill%init(cell)
+            CALL fillfrac%init(cell, zero=.FALSE.)
+            !
+            IF (ld2) CALL d2fill%init(cell, zero=.FALSE.)
+            ! both are written in full by the kernels below before they are read
             !
             !----------------------------------------------------------------------------
             ! Step 0: save local interface function for later use
@@ -821,6 +824,24 @@ CONTAINS
             probe%of_r = probe%of_r / probe%integrate()
             !
             !----------------------------------------------------------------------------
+            ! With OpenACC the local interface, the probe, the filling function and
+            ! (below) the derivatives are placed on the device for the rest of this
+            ! routine: the convolutions and the kernels find them there. The fields
+            ! of the boundary are on the host on entry and are copied back at the end.
+            !
+            CALL loc%device_enter(.TRUE.)
+            !
+            CALL probe%device_enter(.TRUE.)
+            !
+            CALL fillfrac%device_enter(.FALSE.)
+            !
+            CALL fill%device_enter(.FALSE.)
+            !
+            CALL dfill%device_enter(.FALSE.)
+            !
+            IF (ld2) CALL d2fill%device_enter(.FALSE.)
+            !
+            !----------------------------------------------------------------------------
             ! Step 2: compute filled fraction,
             !         i.e. convolution of local boundary with probe
             !
@@ -829,22 +850,19 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Step 3: compute the filling function and its derivative
             !
-            fill%of_r = 0.D0
-            dfill%of_r = 0.D0
+            CALL sa_fill_kernel(cell%nnr, cell%ir_end, thr, spr, fillfrac%of_r, &
+                                fill%of_r, dfill%of_r)
             !
-            DO i = 1, cell%ir_end
-                fill%of_r(i) = 1.D0 - sfunct2(fillfrac%of_r(i), thr, spr)
-                dfill%of_r(i) = -dsfunct2(fillfrac%of_r(i), thr, spr)
-                !
-                IF (nl .OR. nh .AND. deriv_method /= 'fft') &
-                    d2fill%of_r(i) = -d2sfunct2(fillfrac%of_r(i), thr, spr)
-                !
-            END DO
+            IF (ld2) &
+                CALL sa_d2fill_kernel(cell%nnr, cell%ir_end, thr, spr, fillfrac%of_r, &
+                                      d2fill%of_r)
+            !
+            CALL fillfrac%device_delete()
             !
             !----------------------------------------------------------------------------
             ! Step 4: compute solvent-aware interface
             !
-            scal%of_r = loc%of_r + (1.D0 - loc%of_r) * fill%of_r
+            CALL sa_interface_kernel(cell%nnr, loc%of_r, fill%of_r, scal%of_r)
             !
             !----------------------------------------------------------------------------
             ! Step 5: compute boundary derivatives, if needed
@@ -852,6 +870,16 @@ CONTAINS
             SELECT CASE (deriv_method)
                 !
             CASE ('fft')
+                !
+                CALL fill%device_copyout()
+                !
+                CALL dfill%device_copyout()
+                !
+                CALL loc%device_delete()
+                !
+                CALL probe%device_delete()
+                !
+                IF (ld2) CALL d2fill%device_delete()
                 !
                 IF (ng .AND. .NOT. nh) CALL derivatives%gradient(scal, grad)
                 !
@@ -864,16 +892,48 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Allocate local fields for derivatives of convolution
                 !
-                IF (ng) CALL gradloc%init(cell)
+                ! (those that the convolutions write in full are not set to zero)
                 !
-                IF (nl) CALL laplloc%init(cell)
+                lconv = nl .OR. nh
+                !
+                IF (ng) CALL gradloc%init(cell, zero=.NOT. lconv)
+                !
+                IF (nl) CALL laplloc%init(cell, zero=.FALSE.)
                 !
                 IF (nh) CALL hessloc%init(cell)
+                !
+                IF (ng) THEN
+                    !
+                    CALL device_enter_array(SIZE(grad%of_r), grad%of_r, .TRUE.)
+                    !
+                    CALL device_enter_array(SIZE(gradloc%of_r), gradloc%of_r, .NOT. lconv)
+                    !
+                    CALL gradloc%modulus%device_enter(.NOT. lconv)
+                    !
+                END IF
+                !
+                IF (nl) THEN
+                    !
+                    CALL lapl%device_enter(.TRUE.)
+                    !
+                    CALL laplloc%device_enter(.FALSE.)
+                    !
+                END IF
+                !
+                IF (nh) THEN
+                    !
+                    CALL device_enter_array(SIZE(hess%of_r), hess%of_r, .TRUE.)
+                    !
+                    CALL device_enter_array(SIZE(hessloc%of_r), hessloc%of_r, .FALSE.)
+                    !
+                    CALL dsurf%device_enter(.TRUE.)
+                    !
+                END IF
                 !
                 !------------------------------------------------------------------------
                 ! Compute derivative of convolution with probe
                 !
-                IF (nl .OR. nh) CALL this%convolution(gradloc, laplloc, hessloc)
+                IF (lconv) CALL this%convolution(gradloc, laplloc, hessloc)
                 !
                 !------------------------------------------------------------------------
                 ! Update derivatives of interface function in reverse order
@@ -883,6 +943,8 @@ CONTAINS
                     CALL sa_hessian_kernel(cell%nnr, fill%of_r, dfill%of_r, d2fill%of_r, &
                                            loc%of_r, grad%of_r, gradloc%of_r, &
                                            hessloc%of_r, hess%of_r)
+                    !
+                    CALL device_delete_array(SIZE(hessloc%of_r), hessloc%of_r)
                     !
                     CALL hessloc%destroy()
                     !
@@ -895,16 +957,26 @@ CONTAINS
                                              gradloc%of_r, gradloc%modulus%of_r, &
                                              laplloc%of_r, lapl%of_r)
                     !
+                    CALL laplloc%device_delete()
+                    !
                     CALL laplloc%destroy()
                     !
-                    CALL d2fill%destroy()
+                    CALL lapl%device_copyout()
                     !
                 END IF
+                !
+                IF (ld2) CALL d2fill%device_delete()
+                !
+                IF (nl) CALL d2fill%destroy()
                 !
                 IF (ng) THEN
                     !
                     CALL sa_gradient_kernel(cell%nnr, fill%of_r, dfill%of_r, loc%of_r, &
                                             gradloc%of_r, grad%of_r)
+                    !
+                    CALL device_delete_array(SIZE(gradloc%of_r), gradloc%of_r)
+                    !
+                    CALL gradloc%modulus%device_delete()
                     !
                     CALL gradloc%destroy()
                     !
@@ -913,7 +985,26 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Recompute dsurface, if needed
                 !
-                IF (nh) CALL calc_dsurface_no_pre(cell, grad%of_r, hess%of_r, dsurf%of_r)
+                IF (nh) THEN
+                    !
+                    CALL sa_dsurface_kernel(cell%nnr, cell%ir_end, grad%of_r, hess%of_r, &
+                                            dsurf%of_r)
+                    !
+                    CALL device_copyout_array(SIZE(hess%of_r), hess%of_r)
+                    !
+                    CALL dsurf%device_copyout()
+                    !
+                END IF
+                !
+                IF (ng) CALL device_copyout_array(SIZE(grad%of_r), grad%of_r)
+                !
+                CALL fill%device_copyout()
+                !
+                CALL dfill%device_copyout()
+                !
+                CALL loc%device_delete()
+                !
+                CALL probe%device_delete()
                 !
             CASE DEFAULT
                 CALL io%error(routine, "Unexpected derivatives method", 1)
@@ -1016,7 +1107,8 @@ CONTAINS
                 !
                 CALL derivatives%convolution(probe, this%gradient, grad)
                 !
-                CALL grad%update_modulus()
+                CALL sa_modulus_kernel(grad%cell%nnr, grad%cell%ir_end, grad%of_r, &
+                                       grad%modulus%of_r)
                 !
             END IF
             !
@@ -1349,10 +1441,192 @@ CONTAINS
     ! s = loc + (1 - loc) * fill, with fill a function of the convolution of loc with
     ! the probe: each derivative of the local interface is updated in one pass with
     ! the derivatives of that convolution (gradloc, laplloc, hessloc). They are
-    ! ordinary loops also when compiled with OpenACC, as the fields they work on are
-    ! kept on the host.
+    ! offloaded with OpenACC: solvent_aware_boundary places the fields on the device
+    ! for its duration; if they are not there, each kernel copies what it needs.
+    ! Without OpenACC they are ordinary loops.
     !
     !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Filling function and its derivative from the filled fraction, on the first
+    !! ir_end points (the points owned by this process); zero on the others
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_fill_kernel(n, ir_end, thr, spr, fillfrac, fill, dfill)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: thr, spr
+        REAL(DP), INTENT(IN) :: fillfrac(n)
+        !
+        REAL(DP), INTENT(OUT) :: fill(n), dfill(n)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(fillfrac) copyout(fill, dfill)
+        DO k = 1, n
+            !
+            IF (k <= ir_end) THEN
+                fill(k) = 1.D0 - sfunct2(fillfrac(k), thr, spr)
+                dfill(k) = -dsfunct2(fillfrac(k), thr, spr)
+            ELSE
+                fill(k) = 0.D0
+                dfill(k) = 0.D0
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_fill_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Second derivative of the filling function, as sa_fill_kernel
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_d2fill_kernel(n, ir_end, thr, spr, fillfrac, d2fill)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: thr, spr
+        REAL(DP), INTENT(IN) :: fillfrac(n)
+        !
+        REAL(DP), INTENT(OUT) :: d2fill(n)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(fillfrac) copyout(d2fill)
+        DO k = 1, n
+            !
+            IF (k <= ir_end) THEN
+                d2fill(k) = -d2sfunct2(fillfrac(k), thr, spr)
+            ELSE
+                d2fill(k) = 0.D0
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_d2fill_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Solvent-aware interface, scal = loc + (1 - loc) * fill
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_interface_kernel(n, loc, fill, scal)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: loc(n), fill(n)
+        !
+        REAL(DP), INTENT(OUT) :: scal(n)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(loc, fill) copyout(scal)
+        DO k = 1, n
+            scal(k) = loc(k) + (1.D0 - loc(k)) * fill(k)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_interface_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Modulus of a gradient on the first ir_end points, as update_modulus of
+    !! environ_gradient; zero on the others
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_modulus_kernel(n, ir_end, grad, modulus)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: grad(3, n)
+        !
+        REAL(DP), INTENT(OUT) :: modulus(n)
+        !
+        INTEGER :: k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(grad) copyout(modulus)
+        DO k = 1, n
+            !
+            IF (k <= ir_end) THEN
+                modulus(k) = SQRT(grad(1, k)**2 + grad(2, k)**2 + grad(3, k)**2)
+            ELSE
+                modulus(k) = 0.D0
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_modulus_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Derivative of the surface from the gradient and the hessian of the interface,
+    !! on the first ir_end points: the operations of calc_dsurface_no_pre in the same
+    !! order. The other points of dsurf are left as they are.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_dsurface_kernel(n, ir_end, grad, hess, dsurf)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: grad(3, n), hess(3, 3, n)
+        !
+        REAL(DP), INTENT(INOUT) :: dsurf(n)
+        !
+        REAL(DP), PARAMETER :: toldsurface = 1.D-50
+        !
+        INTEGER :: i, j, k
+        REAL(DP) :: gmod, d
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(grad, hess) copy(dsurf) private(gmod, d, j, k)
+        DO i = 1, ir_end
+            d = 0.D0
+            gmod = grad(1, i)**2 + grad(2, i)**2 + grad(3, i)**2
+            !
+            IF (gmod >= toldsurface) THEN
+                !
+                !$acc loop seq
+                DO j = 1, 3
+                    !
+                    !$acc loop seq
+                    DO k = 1, 3
+                        !
+                        IF (j /= k) &
+                            d = d + grad(j, i) * grad(k, i) * hess(j, k, i) - &
+                                grad(j, i) * grad(j, i) * hess(k, k, i)
+                        !
+                    END DO
+                    !
+                END DO
+                !
+                d = d / gmod / SQRT(gmod)
+            END IF
+            !
+            dsurf(i) = d
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_dsurface_kernel
     !------------------------------------------------------------------------------------
     !>
     !! hess(i,j) = hess(i,j) * (1 - fill) - dfill * (grad(i) gradloc(j) + grad(j)
@@ -1376,6 +1650,8 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop collapse(3) &
+        !$acc & copyin(fill, dfill, d2fill, loc, grad, gradloc, hessloc) copy(hess)
         DO k = 1, n
             !
             DO i = 1, 3
@@ -1423,6 +1699,9 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop private(dot) &
+        !$acc & copyin(fill, dfill, d2fill, loc, grad, gradloc, gradlocmod, laplloc) &
+        !$acc & copy(lapl)
         DO k = 1, n
             !
             IF (k <= ir_end) THEN
@@ -1463,6 +1742,7 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
+        !$acc parallel loop collapse(2) copyin(fill, dfill, loc, gradloc) copy(grad)
         DO k = 1, n
             !
             DO i = 1, 3
