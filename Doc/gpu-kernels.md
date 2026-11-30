@@ -428,9 +428,11 @@ which is now transformed once for every pair of ions, only depends on one of the
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by
-1e-7 to 1e-6 Ry (observed on a 96-atom soft-sphere system; among the small tests,
-`tests/pw_mt` with `neutral.in` and `dielectric-default.in` shows it within seconds).
-This predates the kernels and does not come from Environ:
+1e-7 to 1e-5 Ry. On a 96-atom water box with soft spheres, runs of one unchanged
+commit differed by up to 8e-6 Ry; in a set of 24 small cases run twice with the same
+binary, 19 were identical to the printed digits and 5 differed by 1e-8 to 1.3e-6 Ry.
+Among the small tests, `tests/pw_mt` with `neutral.in` and `dielectric-default.in`
+shows it within seconds. This predates the kernels and does not come from Environ:
 
 - QE's FFTW3 driver (`FFTXlib/src/fft_scalar.FFTW3.f90` in the QE tree) creates its
   plans with `FFTW_MEASURE`. FFTW then times several algorithms at start-up and keeps
@@ -438,13 +440,13 @@ This predates the kernels and does not come from Environ:
   differently. Every FFT can therefore differ in its last digit between runs.
 - Environ's iterative solvers stop when a residual falls below a tolerance. A
   last-digit difference can change the iteration at which they stop, which turns
-  1e-15 into 1e-7 to 1e-6 Ry in the energy. Plain QE without Environ, with the same
+  1e-15 into 1e-7 to 1e-5 Ry in the energy. Plain QE without Environ, with the same
   binary, agreed to printed precision.
 - Ruled out by test: uninitialized memory (`MALLOC_PERTURB_`), address randomization,
   and the number of MPI ranks (1 rank also varies).
 - The GPU build is reproducible: it uses the device FFT library.
 
-Consequences: CPU energies of two commits can only be compared down to about 1e-6 Ry
+Consequences: CPU energies of two commits can only be compared down to about 1e-5 Ry
 with a normal build. Element-by-element checks made inside one run are not affected.
 
 ### An example where it shows: `ms_gcs`
