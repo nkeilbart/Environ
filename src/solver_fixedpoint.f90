@@ -482,6 +482,17 @@ CONTAINS
             END DO
             !
             !----------------------------------------------------------------------------
+            ! Compute total electrostatic potential, from the charges on the device
+            !
+            CALL fp_total(nnr, charges%of_r, rhozero%of_r, rhoiter%of_r, rhotot%of_r)
+            !
+            CALL v%device_enter(.FALSE.)
+            !
+            CALL this%direct%poisson(rhotot, v, electrolyte, semiconductor)
+            !
+            CALL v%device_copyout()
+            !
+            !----------------------------------------------------------------------------
             ! Bring the polarization charge back to the host and release the device
             ! copies
             !
@@ -498,11 +509,6 @@ CONTAINS
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1008) delta_en, i
             !
             !----------------------------------------------------------------------------
-            ! Compute total electrostatic potential
-            !
-            rhotot%of_r = charges%of_r + rhozero%of_r + rhoiter%of_r
-            !
-            CALL this%direct%poisson(rhotot, v, electrolyte, semiconductor)
             !
             rhotot%of_r = rhozero%of_r + rhoiter%of_r
             ! store total polarization charge in rhotot
