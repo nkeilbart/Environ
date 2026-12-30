@@ -777,7 +777,7 @@ CONTAINS
         !
         CLASS(environ_boundary), INTENT(INOUT) :: this
         !
-        LOGICAL :: ld2, lconv, lhand
+        LOGICAL :: ld2, lhand
         TYPE(environ_density) :: fillfrac
         TYPE(environ_density) :: d2fill
         !
@@ -936,9 +936,7 @@ CONTAINS
                 !
                 ! (those that the convolutions write in full are not set to zero)
                 !
-                lconv = nl .OR. nh
-                !
-                IF (ng) CALL gradloc%init(cell, zero=.NOT. lconv)
+                IF (ng) CALL gradloc%init(cell, zero=.FALSE.)
                 !
                 IF (nl) CALL laplloc%init(cell, zero=.FALSE.)
                 !
@@ -949,9 +947,10 @@ CONTAINS
                     IF (.NOT. lhand) &
                         CALL device_enter_array(SIZE(grad%of_r), grad%of_r, .TRUE.)
                     !
-                    CALL device_enter_array(SIZE(gradloc%of_r), gradloc%of_r, .NOT. lconv)
+                    CALL device_enter_array(SIZE(gradloc%of_r), gradloc%of_r, .FALSE.)
                     !
-                    CALL gradloc%modulus%device_enter(.NOT. lconv)
+                    CALL gradloc%modulus%device_enter( &
+                        cell%ir_end < cell%nnr)
                     !
                 END IF
                 !
@@ -977,7 +976,7 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Compute derivative of convolution with probe
                 !
-                IF (lconv) CALL this%convolution(gradloc, laplloc, hessloc)
+                IF (ng) CALL this%convolution(gradloc, laplloc, hessloc)
                 !
                 !------------------------------------------------------------------------
                 ! Update derivatives of interface function in reverse order
