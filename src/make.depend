@@ -112,13 +112,11 @@ core_fft.o : gradient.o
 core_fft.o : hessian.o
 core_fft.o : io.o
 core_fft.o : tools_math.o
-core_fft_lowpass.o : ../FFTXlib/fft_interfaces.o
 core_fft_lowpass.o : constants.o
 core_fft_lowpass.o : core_fft.o
 core_fft_lowpass.o : density.o
 core_fft_lowpass.o : gradient.o
 core_fft_lowpass.o : hessian.o
-core_fft_lowpass.o : io.o
 cube.o : density.o
 cube.o : io.o
 cube.o : ions.o

@@ -56,7 +56,8 @@ MODULE class_core_fft
     !
     PRIVATE
     !
-    PUBLIC :: calc_gradient_fft, calc_laplacian_fft, calc_hessian_fft, calc_dsurface_fft
+    PUBLIC :: calc_gradient_fft, calc_laplacian_fft, calc_hessian_fft, calc_dsurface_fft, &
+              calc_force_ions_fft
     ! kernels, also used by core_fft_lowpass
     !
     !------------------------------------------------------------------------------------
@@ -1533,7 +1534,8 @@ CONTAINS
     !! loop runs on the host, as before.
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE calc_force_fft(dfft, g, gg, correction, gstart, rho, nat, z, d, r, force)
+    SUBROUTINE calc_force_fft(dfft, g, gg, correction, gstart, rho, nat, z, d, r, force, &
+                              filter)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -1548,6 +1550,7 @@ CONTAINS
         REAL(DP), INTENT(IN) :: z(nat) ! ionic charges
         REAL(DP), INTENT(IN) :: d(nat) ! gaussian spreads of the smeared ions
         REAL(DP), INTENT(IN) :: r(3, nat) ! positions of the ions
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to rho(G)
         !
         REAL(DP), INTENT(OUT) :: force(3, nat)
         !
@@ -1583,6 +1586,8 @@ CONTAINS
         !$acc host_data use_device(auxr)
         CALL env_fwfft('Rho', auxr, dfft)
         !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, auxr)
         !
         !$acc parallel loop present(dfft, dfft%nl)
         DO n = 1, ngm
@@ -2056,6 +2061,30 @@ CONTAINS
         !
         REAL(DP), INTENT(INOUT) :: force(3, nat)
         !
+        !--------------------------------------------------------------------------------
+        !
+        CALL calc_force_ions_fft(this, nat, rho, ions, force)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE force_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Force of force_fft, optionally with the density filtered in reciprocal space
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_ions_fft(this, nat, rho, ions, force, filter)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_fft), INTENT(IN) :: this
+        INTEGER, INTENT(IN) :: nat
+        TYPE(environ_density), INTENT(IN) :: rho
+        TYPE(environ_functions), INTENT(IN) :: ions
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(:) ! factors applied to rho(G)
+        !
+        REAL(DP), INTENT(INOUT) :: force(3, nat)
+        !
         INTEGER :: i
         !
         REAL(DP) :: fact ! symmetry factor
@@ -2081,7 +2110,8 @@ CONTAINS
         END DO
         !
         CALL calc_force_fft(this%cell%dfft, this%cell%g, this%cell%gg, this%correction, &
-                            this%cell%gstart, rho%of_r, nat, z, d, r, force)
+                            this%cell%gstart, rho%of_r, nat, z, d, r, force, &
+                            filter)
         !
         DEALLOCATE (z, d, r)
         !
@@ -2099,7 +2129,7 @@ CONTAINS
         CALL env_mp_sum(force, rho%cell%dfft%comm)
         !
         !--------------------------------------------------------------------------------
-    END SUBROUTINE force_fft
+    END SUBROUTINE calc_force_ions_fft
     !------------------------------------------------------------------------------------
     !>
     !!  Gradient of Hartree potential in R space from a total
