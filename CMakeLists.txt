@@ -61,6 +61,11 @@ target_link_libraries(env_src
         env_util
     PRIVATE
         qe_mpi_fortran
-        qe_openmp_fortran)
+        qe_openmp_fortran
+        qe_openacc_fortran)
 
-qe_install_targets(env_src env_fft env_util)
+# one call per target, so that the modules of each one are installed where the exported
+# target looks for them
+qe_install_targets(env_util)
+qe_install_targets(env_fft)
+qe_install_targets(env_src)
