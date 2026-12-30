@@ -1234,7 +1234,8 @@ CONTAINS
     !! Convolution of f1 with each of the nc components of f2 (the three components of
     !! a gradient, the nine of a hessian): the same operations as nc calls of
     !! calc_convolution_fft, with f1 brought to reciprocal space once and the
-    !! components exchanged with the device together
+    !! components exchanged with the device together. A hessian is symmetric, so only six
+    !! of its components are transformed and the other three are copied.
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE calc_convolutions_fft(dfft, omega, nc, f1, f2, fout)
@@ -1249,7 +1250,10 @@ CONTAINS
         !
         REAL(DP), INTENT(OUT) :: fout(nc, dfft%nnr)
         !
-        INTEGER :: ic, n, nnr, ngm
+        INTEGER, PARAMETER :: mirror(9) = (/0, 4, 7, 2, 0, 8, 3, 6, 0/)
+        ! position of component (j, i) of a 3x3 tensor for each component (i, j)
+        !
+        INTEGER :: ic, im, n, nnr, ngm
         COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:), aux1(:)
         !
         !--------------------------------------------------------------------------------
@@ -1279,6 +1283,10 @@ CONTAINS
         END DO
         !
         DO ic = 1, nc
+            im = 0
+            IF (nc == 9) im = mirror(ic)
+            !
+            IF (im > 0 .AND. im < ic) CYCLE ! copied from its symmetric component
             !
             !----------------------------------------------------------------------------
             ! Bring the component of f2 to reciprocal space
@@ -1325,6 +1333,15 @@ CONTAINS
             DO n = 1, nnr
                 fout(ic, n) = REAL(auxg(n), kind=DP) * omega
             END DO
+            !
+            IF (im > 0) THEN
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    fout(im, n) = fout(ic, n)
+                END DO
+                !
+            END IF
             !
         END DO
         !
