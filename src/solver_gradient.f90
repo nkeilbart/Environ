@@ -956,6 +956,22 @@ CONTAINS
             END DO
             !
             !----------------------------------------------------------------------------
+            ! In PBC the potential need to have zero average
+            !
+            IF (.NOT. (this%cores%internal_correction .OR. &
+                       this%cores%has_corrections)) THEN
+                !
+                shift = pcg_sum(cell%ir_end, v%of_r)
+                !
+                CALL env_mp_sum(shift, cell%dfft%comm)
+                !
+                shift = -shift * cell%domega / cell%omega
+                !
+                CALL pcg_shift(nnr, shift, v%of_r)
+                !
+            END IF
+            !
+            !----------------------------------------------------------------------------
             ! Bring the solution back to the host and release the device copies. The
             ! potential stays on the device as well if the caller asked for it.
             !
@@ -976,18 +992,6 @@ CONTAINS
             CALL invsqrt%device_delete()
             !
             CALL factsqrt%device_delete()
-            !
-            !----------------------------------------------------------------------------
-            ! In PBC the potential need to have zero average
-            !
-            shift = 0.D0
-            !
-            IF (.NOT. (this%cores%internal_correction .OR. this%cores%has_corrections)) &
-                shift = -v%integrate() / cell%omega
-            !
-            v%of_r = v%of_r + shift
-            !
-            IF (v%device_kept .AND. shift /= 0.D0) CALL pcg_shift(nnr, shift, v%of_r)
             !
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1109) delta_en, i
             !
@@ -1564,6 +1568,22 @@ CONTAINS
             END DO
             !
             !----------------------------------------------------------------------------
+            ! In PBC the potential need to have zero average
+            !
+            IF (.NOT. (this%cores%internal_correction .OR. &
+                       this%cores%has_corrections)) THEN
+                !
+                shift = pcg_sum(cell%ir_end, v%of_r)
+                !
+                CALL env_mp_sum(shift, cell%dfft%comm)
+                !
+                shift = -shift * cell%domega / cell%omega
+                !
+                CALL pcg_shift(nnr, shift, v%of_r)
+                !
+            END IF
+            !
+            !----------------------------------------------------------------------------
             ! Bring the solution back to the host and release the device copies. The
             ! potential stays on the device as well if the caller asked for it.
             !
@@ -1582,18 +1602,6 @@ CONTAINS
                 CALL invsqrt%device_delete()
                 CALL factsqrt%device_delete()
             END IF
-            !
-            !----------------------------------------------------------------------------
-            ! In PBC the potential need to have zero average
-            !
-            shift = 0.D0
-            !
-            IF (.NOT. (this%cores%internal_correction .OR. this%cores%has_corrections)) &
-                shift = -v%integrate() / cell%omega
-            !
-            v%of_r = v%of_r + shift
-            !
-            IF (v%device_kept .AND. shift /= 0.D0) CALL pcg_shift(nnr, shift, v%of_r)
             !
             IF (io%lstdout .AND. io%verbosity >= 1) WRITE (io%unit, 1309) delta_en, i
             !
@@ -1728,6 +1736,34 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE pcg_zero
+    !------------------------------------------------------------------------------------
+    !>
+    !! Sum of the elements of a (of this process)
+    !!
+    !------------------------------------------------------------------------------------
+    FUNCTION pcg_sum(n, a) RESULT(total)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        REAL(DP) :: total
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        total = 0.D0
+        !
+        !$acc parallel loop present(a) reduction(+:total)
+        DO i = 1, n
+            total = total + a(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION pcg_sum
     !------------------------------------------------------------------------------------
     !>
     !! a = a + shift, for a potential that was left on the device
