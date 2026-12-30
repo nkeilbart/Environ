@@ -49,7 +49,7 @@ MODULE class_cell
     !
     PRIVATE
     !
-    PUBLIC :: cell_grid_distance, cell_box_index, cell_box_contains
+    PUBLIC :: cell_grid_distance, cell_box_index, cell_box_owned, cell_box_contains
     !
     !------------------------------------------------------------------------------------
     !>
@@ -870,6 +870,76 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END FUNCTION cell_box_index
+    !------------------------------------------------------------------------------------
+    !>
+    !! Range first(l), ..., last(l) of the offsets m along each direction of a box
+    !! returned by grid_box outside of which no point belongs to this process (see
+    !! grid_parameters for ngrid), so that the work of a process follows the points it
+    !! owns and not the size of the box. The points a process owns along a direction
+    !! may be two separate parts of the box; the range then holds both, and
+    !! cell_box_index still rejects the points in between.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_box_owned(lo, cnt, ngrid, first, last)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: lo(3), cnt(3), ngrid(8)
+        !
+        INTEGER, INTENT(OUT) :: first(3), last(3)
+        !
+        INTEGER :: l, n, start, own, a, b, shift
+        !
+        !--------------------------------------------------------------------------------
+        !
+        first(1) = 0
+        last(1) = cnt(1) - 1
+        !
+        DO l = 2, 3
+            n = ngrid(4 + l)
+            start = ngrid(1 + l) ! first index owned by this process
+            !
+            IF (l == 2) THEN
+                own = ngrid(2)
+            ELSE
+                own = ngrid(8)
+            END IF
+            !
+            first(l) = 0
+            last(l) = -1 ! empty range: no iterations
+            !
+            IF (own <= 0) CYCLE
+            !
+            first(l) = cnt(l)
+            !
+            shift = MODULO(start - lo(l), n)
+            !
+            !----------------------------------------------------------------------------
+            ! The owned indices start at offset shift, or one period before
+            !
+            a = shift
+            b = MIN(shift + own, cnt(l)) - 1
+            !
+            IF (a <= b) THEN
+                first(l) = MIN(first(l), a)
+                last(l) = MAX(last(l), b)
+            END IF
+            !
+            a = MAX(shift - n, 0)
+            b = MIN(shift - n + own, cnt(l)) - 1
+            !
+            IF (a <= b) THEN
+                first(l) = MIN(first(l), a)
+                last(l) = MAX(last(l), b)
+            END IF
+            !
+            IF (last(l) < 0) first(l) = 0 ! empty range: no iterations
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_box_owned
     !------------------------------------------------------------------------------------
     !>
     !! True if point (m1, m2, m3) of the box that starts at lo is also a point of the

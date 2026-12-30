@@ -285,6 +285,7 @@ CONTAINS
         REAL(DP), INTENT(INOUT) :: dens(nnr)
         !
         INTEGER :: i, m1, m2, m3
+        INTEGER :: first(3), last(3)
         LOGICAL :: physical
         REAL(DP) :: r(3), r2
         !
@@ -303,14 +304,16 @@ CONTAINS
             !$acc enter data copyin(dens)
         END IF
         !
+        CALL cell_box_owned(lo, cnt, ngrid, first, last)
+        !
         !$acc parallel loop collapse(3) present(dens) &
         !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
         !$acc & private(i, r, r2, physical)
-        DO m3 = 0, cnt(3) - 1
+        DO m3 = first(3), last(3)
             !
-            DO m2 = 0, cnt(2) - 1
+            DO m2 = first(2), last(2)
                 !
-                DO m1 = 0, cnt(1) - 1
+                DO m1 = first(1), last(1)
                     i = cell_box_index(m1, m2, m3, lo, ngrid)
                     !
                     IF (i < 1 .OR. i > n) CYCLE
@@ -357,6 +360,7 @@ CONTAINS
         REAL(DP), INTENT(INOUT) :: grad(3, nnr)
         !
         INTEGER :: i, m1, m2, m3
+        INTEGER :: first(3), last(3)
         LOGICAL :: physical
         REAL(DP) :: r(3), r2, fact
         !
@@ -377,14 +381,16 @@ CONTAINS
             !$acc enter data copyin(grad)
         END IF
         !
+        CALL cell_box_owned(lo, cnt, ngrid, first, last)
+        !
         !$acc parallel loop collapse(3) present(grad) &
         !$acc & copyin(ngrid, lo, step, at, bg, origin, corners, pos) &
         !$acc & private(i, r, r2, physical, fact)
-        DO m3 = 0, cnt(3) - 1
+        DO m3 = first(3), last(3)
             !
-            DO m2 = 0, cnt(2) - 1
+            DO m2 = first(2), last(2)
                 !
-                DO m1 = 0, cnt(1) - 1
+                DO m1 = first(1), last(1)
                     i = cell_box_index(m1, m2, m3, lo, ngrid)
                     !
                     IF (i < 1 .OR. i > n) CYCLE

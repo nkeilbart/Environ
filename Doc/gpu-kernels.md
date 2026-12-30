@@ -26,7 +26,8 @@ GRID") and `src/function_gaussian.f90` (`gaussian_density_kernel`,
    instead of the whole grid. Every visited point still goes through the same test on
    the distance as before, and points outside the box are beyond the cutoff, where the
    function is exactly constant. This changes which points are visited, not the value
-   at any point.
+   at any point. Each MPI process restricts the loop to the planes it owns
+   (`cell_box_owned`).
 
 3. **The soft-sphere boundary is built sphere by sphere** (`erfc_product_boundary`),
    and its force term is integrated where it is computed
@@ -34,7 +35,7 @@ GRID") and `src/function_gaussian.f90` (`gaussian_density_kernel`,
    The products and sums are therefore accumulated in a different order.
 
 4. **On the device,** `EXP`, `SQRT` and the divisions are those of the device, and the
-   error function is evaluated by the routines in `src/function_erfc.f90` that are
+   error function is evaluated by the routines in `src/tools_math.f90` that are
    marked `!$acc routine seq`.
 
 ## Measured differences from the original loops
