@@ -1766,7 +1766,7 @@ CONTAINS
     END FUNCTION pcg_sum
     !------------------------------------------------------------------------------------
     !>
-    !! a = a + shift, for a potential that was left on the device
+    !! a = a + shift, for a potential on the device
     !!
     !------------------------------------------------------------------------------------
     SUBROUTINE pcg_shift(n, shift, a)

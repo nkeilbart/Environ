@@ -81,6 +81,10 @@ MODULE class_boundary
         ! the fields of the boundary are kept on the device, where they are built,
         ! and are copied to the host only when asked for (sync_host)
         !
+        LOGICAL :: keep_fields = .FALSE.
+        ! set by the owner of the boundary if it reads the fields on the device: only
+        ! then are they kept there
+        !
         !--------------------------------------------------------------------------------
         !
         TYPE(environ_cell), POINTER :: cell => NULL()

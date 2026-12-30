@@ -262,8 +262,12 @@ The sqrt-preconditioned solvers (`generalized_sqrt`, `linearized_pb_sqrt`) do al
 their set-up on the device and read no field of the dielectric on the host. The other
 solvers sync what they read at their entry points.
 
-On the 32-water grid (108x108x160) this keeps about 20 arrays of the size of the grid
-on the device, roughly 300 MB.
+Only fields that are read on the device stay there. The second derivative of the
+switching function and the modulus of `gradlog` are deleted once used, and the
+electronic boundary of an electrolyte, which is read on the host, keeps nothing
+(`keep_fields` is set for the solvent only): `scaled` and `dscaled` are copied back.
+On the 32-water grid (108x108x160) about 18 arrays of the size of the grid remain,
+roughly 270 MB.
 
 Building the dielectric on the device changes its fields at rounding level (2e-15
 relative, see below), because `EXP` and `LOG` are those of the device. Total energies

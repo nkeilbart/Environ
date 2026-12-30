@@ -301,8 +301,6 @@ CONTAINS
             !
             CALL this%dscaled%device_delete()
             !
-            CALL this%d2scaled%device_delete()
-            !
             IF (this%need_gradient) THEN
                 !
                 CALL device_delete_array(SIZE(this%gradient%of_r), this%gradient%of_r)
@@ -348,8 +346,6 @@ CONTAINS
         !
         CALL this%dscaled%device_sync_host()
         !
-        CALL this%d2scaled%device_sync_host()
-        !
         !--------------------------------------------------------------------------------
     END SUBROUTINE sync_host_boundary_electronic
     !------------------------------------------------------------------------------------
@@ -375,7 +371,7 @@ CONTAINS
         TYPE(environ_hessian), POINTER :: hessloc
         !
         INTEGER :: i, j
-        LOGICAL :: ldevice, lcopy, lsurface, lkeep
+        LOGICAL :: ldevice, lcopy, lsurface, lkeep, lprint
         !
         CHARACTER(LEN=80) :: routine = 'boundary_of_density'
         !
@@ -429,19 +425,25 @@ CONTAINS
             ! when and if host code asks for them. When whole fields are printed the
             ! host copies are kept current as before.
             !
-            lkeep = ldevice .AND. io%verbosity < 3
+            ! Only the owner of the solvent boundary reads its fields on the device
+            ! (keep_fields). The boundary of an electrolyte is read on the host, and
+            ! only scaled and dscaled are: they are copied back and nothing is kept.
+            ! The second derivative of the switching function is only used here.
+            !
+            lprint = io%verbosity >= 3
+            lkeep = ldevice .AND. this%keep_fields .AND. .NOT. lprint
             !
             IF (ldevice) THEN
                 !
                 CALL device_enter_array(cell%nnr, denloc%of_r, .TRUE.)
+                !
+                CALL device_enter_array(cell%nnr, d2scal%of_r, lcopy)
                 !
                 IF (.NOT. this%fields_on_device) THEN
                     !
                     CALL device_enter_array(cell%nnr, scal%of_r, lcopy)
                     !
                     CALL device_enter_array(cell%nnr, dscal%of_r, lcopy)
-                    !
-                    CALL device_enter_array(cell%nnr, d2scal%of_r, lcopy)
                     !
                     IF (this%need_gradient) THEN
                         !
@@ -560,14 +562,14 @@ CONTAINS
                 !
                 CALL device_delete_array(cell%nnr, denloc%of_r)
                 !
+                CALL release(cell%nnr, d2scal%of_r)
+                !
                 IF (lkeep) THEN
                     this%fields_on_device = .TRUE.
                     !
                     CALL scal%device_mark_stale()
                     !
                     CALL dscal%device_mark_stale()
-                    !
-                    CALL d2scal%device_mark_stale()
                     !
                     IF (this%need_gradient) CALL grad%device_mark_stale()
                     !
@@ -580,17 +582,15 @@ CONTAINS
                     !
                     CALL device_copyout_array(cell%nnr, dscal%of_r)
                     !
-                    CALL device_copyout_array(cell%nnr, d2scal%of_r)
-                    !
                     IF (this%need_gradient) THEN
                         !
-                        CALL device_copyout_array(3 * cell%nnr, grad%of_r)
+                        CALL release(3 * cell%nnr, grad%of_r)
                         !
-                        CALL device_copyout_array(cell%nnr, grad%modulus%of_r)
+                        CALL release(cell%nnr, grad%modulus%of_r)
                         !
                     END IF
                     !
-                    IF (this%need_laplacian) CALL device_copyout_array(cell%nnr, lapl%of_r)
+                    IF (this%need_laplacian) CALL release(cell%nnr, lapl%of_r)
                     !
                     IF (lsurface) CALL device_copyout_array(cell%nnr, dsurf%of_r)
                 END IF
@@ -599,6 +599,31 @@ CONTAINS
             !
         END ASSOCIATE
         !
+        !--------------------------------------------------------------------------------
+    CONTAINS
+        !--------------------------------------------------------------------------------
+        !>
+        !! Removes a field from the device, copying it back only to be printed
+        !!
+        !--------------------------------------------------------------------------------
+        SUBROUTINE release(n, a)
+            !----------------------------------------------------------------------------
+            !
+            IMPLICIT NONE
+            !
+            INTEGER, INTENT(IN) :: n
+            REAL(DP), INTENT(INOUT) :: a(n)
+            !
+            !----------------------------------------------------------------------------
+            !
+            IF (lprint) THEN
+                CALL device_copyout_array(n, a)
+            ELSE
+                CALL device_delete_array(n, a)
+            END IF
+            !
+            !----------------------------------------------------------------------------
+        END SUBROUTINE release
         !--------------------------------------------------------------------------------
     END SUBROUTINE boundary_of_density
     !------------------------------------------------------------------------------------

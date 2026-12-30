@@ -1162,6 +1162,9 @@ CONTAINS
                 solvent_mode, setup%lgradient, setup%need_factsqrt, setup%lsurface, &
                 setup%outer_container, deriv_method, environment_cell, 'solvent')
             !
+            this%solvent%keep_fields = .TRUE.
+            ! the dielectric and the potential of the cavity read them on the device
+            !
             !----------------------------------------------------------------------------
             ! Boundary awareness
             !

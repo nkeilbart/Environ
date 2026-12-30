@@ -77,6 +77,7 @@ MODULE class_dielectric
         LOGICAL :: lupdate = .FALSE.
         !
         LOGICAL :: fields_on_device = .FALSE.
+        LOGICAL :: background_on_device = .FALSE.
         ! the fields built by of_boundary are kept on the device; when they are also
         ! built there, they are copied to the host only when asked for
         !
@@ -373,15 +374,15 @@ CONTAINS
         !
         IF (this%fields_on_device) THEN
             !
-            CALL this%background%device_delete()
+            IF (this%background_on_device) CALL this%background%device_delete()
+            !
+            this%background_on_device = .FALSE.
             !
             CALL this%epsilon%device_delete()
             !
             CALL this%depsilon%device_delete()
             !
             CALL device_delete_array(SIZE(this%gradlog%of_r), this%gradlog%of_r)
-            !
-            CALL this%gradlog%modulus%device_delete()
             !
             IF (this%need_gradient) THEN
                 !
@@ -482,13 +483,13 @@ CONTAINS
             !
             CALL this%background%device_enter(.TRUE.)
             !
+            this%background_on_device = .TRUE.
+            !
             CALL this%epsilon%device_enter(.FALSE.)
             !
             CALL this%depsilon%device_enter(.FALSE.)
             !
             CALL device_enter_array(SIZE(this%gradlog%of_r), this%gradlog%of_r, .FALSE.)
-            !
-            CALL this%gradlog%modulus%device_enter(.TRUE.)
             !
             IF (this%need_gradient) THEN
                 !
@@ -502,6 +503,10 @@ CONTAINS
             IF (this%need_factsqrt) CALL this%factsqrt%device_enter(.FALSE.)
             !
         END IF
+        !
+        IF (ldev) CALL this%gradlog%modulus%device_enter( &
+            this%epsilon%cell%ir_end < this%epsilon%cell%nnr)
+        ! not read on the device: only there while it is written
         !
         ASSOCIATE (nnr => this%epsilon%cell%nnr, &
                    ir_end => this%epsilon%cell%ir_end, &
@@ -589,6 +594,8 @@ CONTAINS
         !
         IF (ldev) THEN
             !
+            CALL this%gradlog%modulus%device_delete()
+            !
             CALL this%epsilon%device_mark_stale()
             !
             CALL this%depsilon%device_mark_stale()
@@ -602,17 +609,14 @@ CONTAINS
         ELSE IF (lfirst) THEN
             !
             !----------------------------------------------------------------------------
-            ! Built on the host: place the fields on the device with their values
-            !
-            CALL this%background%device_enter(.TRUE.)
+            ! Built on the host: place the fields on the device with their values. The
+            ! background and the modulus of gradlog are not read there.
             !
             CALL this%epsilon%device_enter(.TRUE.)
             !
             CALL this%depsilon%device_enter(.TRUE.)
             !
             CALL device_enter_array(SIZE(this%gradlog%of_r), this%gradlog%of_r, .TRUE.)
-            !
-            CALL this%gradlog%modulus%device_enter(.TRUE.)
             !
             IF (this%need_gradient) THEN
                 !
@@ -635,8 +639,6 @@ CONTAINS
             CALL this%depsilon%device_update_device()
             !
             CALL device_update_device_array(SIZE(this%gradlog%of_r), this%gradlog%of_r)
-            !
-            CALL this%gradlog%modulus%device_update_device()
             !
             IF (this%need_gradient) THEN
                 !
