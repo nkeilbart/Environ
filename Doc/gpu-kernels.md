@@ -473,6 +473,26 @@ routines can be restructured like the other two: every term of
 lives on the box of that sphere, and the hessian of the potential of a smeared ion,
 which is now transformed once for every pair of ions, only depends on one of them.
 
+## Speed and memory
+
+Whole `pw.x` runs with QE 7.6. "Before" is the code with the CMake build inside QE but
+without the kernels, built in the same way. GPU: NVHPC 26.11, RTX 5080, 1 rank. CPU:
+GCC 15.2, 4 ranks. Shortest of three runs (one run for "before", except the first
+line), on an otherwise idle machine. The first two cases are 32 water molecules (96
+atoms) on a 108x108x160 grid. The GPU memory is the peak of the whole run, QE included.
+
+| Case | GPU before | GPU now | CPU before | CPU now | GPU memory before | now |
+|---|---|---|---|---|---|---|
+| SCCS boundary | 26.7 s | 4.4 s | 16.8 s | 14.3 s | 4943 MB | 5339 MB |
+| Soft spheres | 403 s | 5.3 s | 156 s | 27.5 s | 5040 MB | 5273 MB |
+| Solvent-aware, SCCS | 104 s | 6.5 s | 47.2 s | 34.5 s | 2090 MB | 2588 MB |
+| Field-aware, soft spheres | 27.8 s | 3.8 s | 13.2 s | 7.8 s | 1986 MB | 2231 MB |
+| Linearized PB, SCCS | 11.6 s | 2.2 s | 7.1 s | 6.1 s | 1511 MB | 1837 MB |
+
+Before the kernels nearly all of Environ ran on the host also in the GPU build, with one
+process. Soft spheres gain on the CPU as well, because each sphere is evaluated only on
+its box. The highest peak memory of a CPU rank is not larger than before in these runs.
+
 ## Peak memory of the CPU build
 
 With the kernels the CPU build reports a higher peak memory on an SCCS run with a
