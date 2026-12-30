@@ -547,6 +547,8 @@ CONTAINS
                 !
                 IF (nh) THEN
                     !
+                    hess%of_r = 0.D0 ! the routine below adds to it
+                    !
                     CALL dsurface_of_boundary(nss, local, gradloc, hessloc, grad, hess, dsurf)
                     !
                     IF (nl) lapl%of_r = hess%trace()
@@ -626,6 +628,12 @@ CONTAINS
                     IF (nl .AND. .NOT. nh) CALL laplloc(1)%init(cell)
                     !
                     IF (nh) CALL hessloc(1)%init(cell)
+                    !
+                    ! the contributions of the spheres are added to these fields
+                    !
+                    IF (nl .AND. .NOT. nh) lapl%of_r = 0.D0
+                    !
+                    IF (nh) hess%of_r = 0.D0
                     !
                     DO i = 1, nss
                         !
