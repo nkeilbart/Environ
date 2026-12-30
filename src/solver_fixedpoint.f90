@@ -265,9 +265,6 @@ CONTAINS
         !
         CALL env_start_clock(routine)
         !
-        IF (ASSOCIATED(charges%dielectric)) CALL charges%dielectric%sync_host()
-        ! the solvers read fields of the dielectric on the host
-        !
         IF (this%auxiliary == 'ioncc') THEN
             !
             IF (ASSOCIATED(charges%dielectric)) THEN
@@ -312,9 +309,6 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        IF (PRESENT(dielectric)) CALL dielectric%sync_host()
-        ! the solvers read fields of the dielectric on the host
         !
         IF (this%auxiliary == 'ioncc') THEN
             !

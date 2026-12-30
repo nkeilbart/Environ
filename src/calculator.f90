@@ -654,7 +654,7 @@ CONTAINS
             IF (setup%lrigidsolvent) THEN
                 de_dboundary%of_r = 0.D0
                 !
-                CALL main%solvent%sync_host()
+                CALL main%solvent%sync_host_force()
                 !
                 IF (setup%lstatic) CALL main%static%depsilon%device_sync_host()
                 ! the fields of the boundary and of the dielectric are read on the host
@@ -708,7 +708,7 @@ CONTAINS
             IF (setup%lrigidelectrolyte) THEN
                 de_dboundary%of_r = 0.D0
                 !
-                CALL main%electrolyte%boundary%sync_host()
+                CALL main%electrolyte%boundary%sync_host_force()
                 !
                 ! if electrolyte is present, add its non-electrostatic contribution
                 CALL main%electrolyte%de_dboundary(de_dboundary)

@@ -158,9 +158,6 @@ CONTAINS
         !
         CALL env_start_clock(routine)
         !
-        IF (ASSOCIATED(charges%dielectric)) CALL charges%dielectric%sync_host()
-        ! the solvers read fields of the dielectric on the host
-        !
         IF (ASSOCIATED(charges%dielectric)) THEN
             !
             CALL this%pb_newton(v, charges%density, charges%electrolyte, &
@@ -196,9 +193,6 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock(routine)
-        !
-        IF (PRESENT(dielectric)) CALL dielectric%sync_host()
-        ! the solvers read fields of the dielectric on the host
         !
         CALL this%pb_newton(v, charges, electrolyte, dielectric, inner=inner)
         !

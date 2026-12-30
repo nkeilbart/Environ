@@ -186,6 +186,7 @@ MODULE class_boundary
         PROCEDURE :: invert => invert_boundary
         !
         PROCEDURE :: sync_host => sync_host_boundary
+        PROCEDURE :: sync_host_force => sync_host_boundary_force
         PROCEDURE :: sync_host_extra => sync_host_boundary_extra
         !
         !--------------------------------------------------------------------------------
@@ -1128,6 +1129,27 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE sync_host_boundary
+    !------------------------------------------------------------------------------------
+    !>
+    !! Updates the fields that the routines of the forces read on the host: the
+    !! surface derivative and the fields of the extended types
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sync_host_boundary_force(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (this%need_hessian) CALL this%dsurface%device_sync_host()
+        !
+        CALL this%sync_host_extra()
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sync_host_boundary_force
     !------------------------------------------------------------------------------------
     !>
     !! Fields of the extended types, for sync_host: none by default
