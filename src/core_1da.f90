@@ -1506,6 +1506,7 @@ CONTAINS
                 ! Save planar average of flatband potential
                 !
                 ez_ms = 0.D0
+                v_cut = 0.D0
                 !
                 IF (.NOT. ALLOCATED(avgd_pot)) ALLOCATE (avgd_pot(naxis))
                 !
