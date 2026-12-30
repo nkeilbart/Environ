@@ -129,6 +129,8 @@ MODULE class_boundary
         !
         TYPE(environ_function_erfc) :: solvent_probe
         REAL(DP) :: filling_threshold, filling_spread
+        REAL(DP) :: probe_at(3, 3) = 0.D0, probe_origin(3) = 0.D0
+        ! cell for which the probe was computed
         !
         TYPE(environ_density) :: local
         TYPE(environ_density) :: probe
@@ -377,6 +379,8 @@ CONTAINS
         CALL this%local%init(this%cell, 'local_'//this%label)
         !
         CALL this%probe%init(this%cell, 'probe_'//this%label)
+        !
+        this%probe_at = 0.D0
         !
         CALL this%filling%init(this%cell, 'filling_'//this%label)
         !
@@ -809,7 +813,7 @@ CONTAINS
             !
             !----------------------------------------------------------------------------
             !
-            ld2 = nl .OR. nh .AND. deriv_method /= 'fft'
+            ld2 = (nl .OR. nh) .AND. deriv_method /= 'fft'
             !
             CALL fillfrac%init(cell, zero=.FALSE.)
             !
@@ -844,9 +848,19 @@ CONTAINS
             ! Step 1: compute the convolution function,
             !         this may be made moved out of here
             !
-            CALL this%solvent_probe%density(probe, .TRUE.)
+            ! (the probe only depends on the cell and its origin, which follows the
+            ! center of the system when the cells of Environ and QE differ)
             !
-            probe%of_r = probe%of_r / probe%integrate()
+            IF (ANY(this%probe_at /= cell%at) .OR. &
+                ANY(this%probe_origin /= cell%origin)) THEN
+                !
+                CALL this%solvent_probe%density(probe, .TRUE.)
+                !
+                probe%of_r = probe%of_r / probe%integrate()
+                !
+                this%probe_at = cell%at
+                this%probe_origin = cell%origin
+            END IF
             !
             !----------------------------------------------------------------------------
             ! With OpenACC the local interface, the probe, the filling function and
@@ -905,23 +919,7 @@ CONTAINS
                 !
                 CALL probe%device_delete()
                 !
-                IF (ld2) CALL d2fill%device_delete()
-                !
-                IF (lhand) THEN ! the derivatives are recomputed from the interface
-                    !
-                    IF (ng) CALL device_delete_array(SIZE(grad%of_r), grad%of_r)
-                    !
-                    IF (nl) CALL lapl%device_delete()
-                    !
-                    IF (nh) THEN
-                        !
-                        CALL device_delete_array(SIZE(hess%of_r), hess%of_r)
-                        !
-                        CALL dsurf%device_copyout()
-                        !
-                    END IF
-                    !
-                END IF
+                ! (the build handed over no derivatives: see boundary_of_density)
                 !
                 IF (ng .AND. .NOT. nh) CALL derivatives%gradient(scal, grad)
                 !
@@ -940,7 +938,7 @@ CONTAINS
                 !
                 IF (nl) CALL laplloc%init(cell, zero=.FALSE.)
                 !
-                IF (nh) CALL hessloc%init(cell)
+                IF (nh) CALL hessloc%init(cell, zero=.FALSE.)
                 !
                 IF (ng) THEN
                     !
@@ -949,8 +947,7 @@ CONTAINS
                     !
                     CALL device_enter_array(SIZE(gradloc%of_r), gradloc%of_r, .FALSE.)
                     !
-                    CALL gradloc%modulus%device_enter( &
-                        cell%ir_end < cell%nnr)
+                    CALL gradloc%modulus%device_enter(.FALSE.)
                     !
                 END IF
                 !
@@ -1010,7 +1007,7 @@ CONTAINS
                 !
                 IF (ld2) CALL d2fill%device_delete()
                 !
-                IF (nl) CALL d2fill%destroy()
+                IF (ld2) CALL d2fill%destroy()
                 !
                 IF (ng) THEN
                     !
@@ -1033,7 +1030,8 @@ CONTAINS
                     CALL sa_dsurface_kernel(cell%nnr, cell%ir_end, grad%of_r, hess%of_r, &
                                             dsurf%of_r)
                     !
-                    CALL device_copyout_array(SIZE(hess%of_r), hess%of_r)
+                    CALL device_delete_array(SIZE(hess%of_r), hess%of_r)
+                    ! only read here, to compute dsurf
                     !
                     CALL dsurf%device_copyout()
                     !

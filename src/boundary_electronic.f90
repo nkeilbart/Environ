@@ -373,7 +373,8 @@ CONTAINS
         TYPE(environ_density), POINTER :: denloc
         TYPE(environ_hessian), POINTER :: hessloc
         !
-        LOGICAL :: ldevice, lcopy, lsurface, lhessian, lkeep, lhand, lprint
+        LOGICAL :: ldevice, lcopy, lsurface, lhessian, lkeep, lhand, lprint, &
+                   lderiv
         !
         CHARACTER(LEN=80) :: routine = 'boundary_of_density'
         !
@@ -439,6 +440,12 @@ CONTAINS
             lkeep = ldevice .AND. this%keep_fields .AND. .NOT. lprint .AND. &
                     .NOT. this%solvent_aware
             !
+            ! With FFT derivatives those of a solvent-aware boundary are computed by
+            ! solvent_aware_boundary, from the corrected interface function.
+            !
+            lderiv = .NOT. (this%solvent_aware .AND. .NOT. PRESENT(density) .AND. &
+                            this%derivatives_method == 'fft')
+            !
             IF (ldevice) THEN
                 !
                 CALL device_enter_array(cell%nnr, denloc%of_r, .TRUE.)
@@ -451,7 +458,7 @@ CONTAINS
                     !
                     CALL device_enter_array(cell%nnr, dscal%of_r, lcopy)
                     !
-                    IF (this%need_gradient) THEN
+                    IF (this%need_gradient .AND. lderiv) THEN
                         !
                         CALL device_enter_array(3 * cell%nnr, grad%of_r, .FALSE.)
                         !
@@ -459,13 +466,13 @@ CONTAINS
                         !
                     END IF
                     !
-                    IF (this%need_laplacian) &
+                    IF (this%need_laplacian .AND. lderiv) &
                         CALL device_enter_array(cell%nnr, lapl%of_r, .FALSE.)
                     !
-                    IF (lsurface .OR. lhessian) &
+                    IF ((lsurface .OR. lhessian) .AND. lderiv) &
                         CALL device_enter_array(cell%nnr, dsurf%of_r, lcopy)
                     !
-                    IF (lhessian) &
+                    IF (lhessian .AND. lderiv) &
                         CALL device_enter_array(9 * cell%nnr, this%hessian%of_r, .FALSE.)
                     !
                 END IF
@@ -484,7 +491,9 @@ CONTAINS
                 !
             CASE ('fft')
                 !
-                IF (lsurface) THEN
+                IF (.NOT. lderiv) THEN
+                    CONTINUE
+                ELSE IF (lsurface) THEN
                     !
                     IF (this%need_laplacian) THEN
                         CALL derivatives%dsurface(scal, grad, dsurf, lapl)
@@ -538,7 +547,7 @@ CONTAINS
             !
             this%volume = this%volume * cell%domega
             !
-            IF (this%need_gradient) THEN
+            IF (this%need_gradient .AND. lderiv) THEN
                 !
                 CALL sccs_modulus(ldevice, cell%ir_end, grad%of_r, grad%modulus%of_r)
                 !
@@ -587,7 +596,7 @@ CONTAINS
                     !
                     CALL device_copyout_array(cell%nnr, dscal%of_r)
                     !
-                    IF (this%need_gradient) THEN
+                    IF (this%need_gradient .AND. lderiv) THEN
                         !
                         IF (.NOT. lhand) &
                             CALL release(3 * cell%nnr, grad%of_r, this%solvent_aware)

@@ -368,6 +368,12 @@ restore `.AND. .NOT. this%solvent_aware` in the test of `boundary_of_functions`
 `solvent_aware_boundary`: the kernels then copy their arguments at every call, which
 is slower than the original loops, so remove their directives as well.
 
+The corrected hessian is only read by `sa_dsurface_kernel` and is deleted afterwards.
+The probe is computed again only if the cell or its origin changes.
+With FFT derivatives `boundary_of_density` computes none for a solvent-aware boundary,
+and places none on the device:
+`solvent_aware_boundary` takes them from the corrected interface.
+
 Against the original whole-array expressions, in the same run, every element of every
 field (42 runs of the test suites with a dielectric, uniform and with regions, both
 kinds of boundary): within 1e-15 relative with gfortran and 2e-15 with nvfortran. The
