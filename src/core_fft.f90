@@ -56,6 +56,9 @@ MODULE class_core_fft
     !
     PRIVATE
     !
+    PUBLIC :: calc_gradient_fft, calc_laplacian_fft, calc_hessian_fft, calc_dsurface_fft
+    ! kernels, also used by core_fft_lowpass
+    !
     !------------------------------------------------------------------------------------
     !>
     !!
@@ -376,10 +379,39 @@ CONTAINS
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !>
+    !! Multiplies the Fourier components aux(G) of a function by filter(G). Only the
+    !! components at +G are changed: the derivative kernels read no others.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_filter_gvectors(dfft, filter, aux)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: filter(dfft%ngm)
+        !
+        COMPLEX(DP), INTENT(INOUT) :: aux(dfft%nnr)
+        !
+        INTEGER :: n, ngm
+        !
+        !--------------------------------------------------------------------------------
+        !
+        ngm = dfft%ngm
+        !
+        !$acc parallel loop present(dfft, dfft%nl, aux) copyin(filter)
+        DO n = 1, ngm
+            aux(dfft%nl(n)) = aux(dfft%nl(n)) * filter(n)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_filter_gvectors
+    !------------------------------------------------------------------------------------
+    !>
     !! Calculates ga = \grad a
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE calc_gradient_fft(dfft, g, a, ga)
+    SUBROUTINE calc_gradient_fft(dfft, g, a, ga, filter)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -387,6 +419,7 @@ CONTAINS
         TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
         REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
         REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
         !
         REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
         !
@@ -410,6 +443,8 @@ CONTAINS
         !$acc host_data use_device(aux)
         CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
         !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
         !
         !--------------------------------------------------------------------------------
         ! Multiply by (iG) to get (\grad_ipol a)(G)
@@ -642,7 +677,7 @@ CONTAINS
     !! Calculates lapla = laplacian(a)
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE calc_laplacian_fft(dfft, gg, a, lapla)
+    SUBROUTINE calc_laplacian_fft(dfft, gg, a, lapla, filter)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -650,6 +685,7 @@ CONTAINS
         TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
         REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
         REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
         !
         REAL(DP), INTENT(OUT) :: lapla(dfft%nnr)
         !
@@ -674,6 +710,8 @@ CONTAINS
         !$acc host_data use_device(aux)
         CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
         !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
         !
         !--------------------------------------------------------------------------------
         ! Compute the laplacian
@@ -716,7 +754,7 @@ CONTAINS
     !! Calculates ga = \grad a and ha = hessian(a)
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE calc_hessian_fft(dfft, g, a, ga, ha)
+    SUBROUTINE calc_hessian_fft(dfft, g, a, ga, ha, filter)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -724,21 +762,22 @@ CONTAINS
         TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
         REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
         REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
         !
         REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
         REAL(DP), INTENT(OUT) :: ha(3, 3, dfft%nnr)
         !
         INTEGER :: i, j, n, nnr, ngm
-        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:), haux(:)
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
         !
         !--------------------------------------------------------------------------------
         !
         nnr = dfft%nnr
         ngm = dfft%ngm
         !
-        ALLOCATE (aux(nnr), gaux(nnr), haux(nnr))
+        ALLOCATE (aux(nnr), gaux(nnr))
         !
-        !$acc data copyin(a, g) copyout(ga, ha) create(aux, gaux, haux)
+        !$acc data copyin(a, g) copyout(ga, ha) create(aux, gaux)
         !
         !$acc parallel loop
         DO n = 1, nnr
@@ -748,6 +787,8 @@ CONTAINS
         !$acc host_data use_device(aux)
         CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
         !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
         !
         !--------------------------------------------------------------------------------
         ! Multiply by (iG) to get (\grad_ipol a)(G)
@@ -773,33 +814,33 @@ CONTAINS
                 !
                 !$acc parallel loop
                 DO n = 1, nnr
-                    haux(n) = (0.0_DP, 0.0_DP)
+                    gaux(n) = (0.0_DP, 0.0_DP)
                 END DO
                 !
                 IF (dfft%lgamma) THEN
                     !
                     !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
                     DO n = 1, ngm
-                        haux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
-                        haux(dfft%nlm(n)) = CONJG(haux(dfft%nl(n)))
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        gaux(dfft%nlm(n)) = CONJG(gaux(dfft%nl(n)))
                     END DO
                     !
                 ELSE
                     !
                     !$acc parallel loop present(dfft, dfft%nl)
                     DO n = 1, ngm
-                        haux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
                     END DO
                     !
                 END IF
                 !
-                !$acc host_data use_device(haux)
-                CALL env_invfft('Rho', haux, dfft) ! bring back to R-space
+                !$acc host_data use_device(gaux)
+                CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space
                 !$acc end host_data
                 !
                 !$acc parallel loop
                 DO n = 1, nnr
-                    ha(i, j, n) = tpi2 * REAL(haux(n), kind=DP)
+                    ha(i, j, n) = tpi2 * REAL(gaux(n), kind=DP)
                     ! add the factor (2\pi)**2 missing in the definition of G
                     !
                     ha(j, i, n) = ha(i, j, n)
@@ -811,7 +852,7 @@ CONTAINS
         !
         !$acc end data
         !
-        DEALLOCATE (aux, gaux, haux)
+        DEALLOCATE (aux, gaux)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_hessian_fft
@@ -825,7 +866,7 @@ CONTAINS
     !! not need a hessian on the host.
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE calc_dsurface_fft(dfft, g, ir_end, a, ga, dsurf, lapla)
+    SUBROUTINE calc_dsurface_fft(dfft, g, ir_end, a, ga, dsurf, lapla, filter)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -834,6 +875,7 @@ CONTAINS
         REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
         INTEGER, INTENT(IN) :: ir_end
         REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
         !
         REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
         REAL(DP), INTENT(INOUT) :: dsurf(dfft%nnr)
@@ -843,7 +885,7 @@ CONTAINS
         !
         INTEGER :: i, j, k, n, nnr, ngm
         REAL(DP) :: g1, g2, g3, gmod, d
-        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:), haux(:)
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
         REAL(DP), ALLOCATABLE :: hess(:, :)
         !
         !--------------------------------------------------------------------------------
@@ -851,10 +893,10 @@ CONTAINS
         nnr = dfft%nnr
         ngm = dfft%ngm
         !
-        ALLOCATE (aux(nnr), gaux(nnr), haux(nnr))
+        ALLOCATE (aux(nnr), gaux(nnr))
         ALLOCATE (hess(6, nnr)) ! (1,1), (2,1), (2,2), (3,1), (3,2), (3,3)
         !
-        !$acc data copyin(a, g) copyout(ga) copy(dsurf) create(aux, gaux, haux, hess)
+        !$acc data copyin(a, g) copyout(ga) copy(dsurf) create(aux, gaux, hess)
         !
         !$acc parallel loop
         DO n = 1, nnr
@@ -864,6 +906,8 @@ CONTAINS
         !$acc host_data use_device(aux)
         CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
         !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
         !
         !--------------------------------------------------------------------------------
         ! Gradient and second derivatives, as in calc_hessian_fft
@@ -889,33 +933,33 @@ CONTAINS
                 !
                 !$acc parallel loop
                 DO n = 1, nnr
-                    haux(n) = (0.0_DP, 0.0_DP)
+                    gaux(n) = (0.0_DP, 0.0_DP)
                 END DO
                 !
                 IF (dfft%lgamma) THEN
                     !
                     !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
                     DO n = 1, ngm
-                        haux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
-                        haux(dfft%nlm(n)) = CONJG(haux(dfft%nl(n)))
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        gaux(dfft%nlm(n)) = CONJG(gaux(dfft%nl(n)))
                     END DO
                     !
                 ELSE
                     !
                     !$acc parallel loop present(dfft, dfft%nl)
                     DO n = 1, ngm
-                        haux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
                     END DO
                     !
                 END IF
                 !
-                !$acc host_data use_device(haux)
-                CALL env_invfft('Rho', haux, dfft) ! bring back to R-space
+                !$acc host_data use_device(gaux)
+                CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space
                 !$acc end host_data
                 !
                 !$acc parallel loop
                 DO n = 1, nnr
-                    hess(k, n) = tpi2 * REAL(haux(n), kind=DP)
+                    hess(k, n) = tpi2 * REAL(gaux(n), kind=DP)
                     ! add the factor (2\pi)**2 missing in the definition of G
                 END DO
                 !
@@ -962,7 +1006,7 @@ CONTAINS
         !
         !$acc end data
         !
-        DEALLOCATE (aux, gaux, haux, hess)
+        DEALLOCATE (aux, gaux, hess)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dsurface_fft
