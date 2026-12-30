@@ -213,6 +213,7 @@ CONTAINS
         !
         REAL(DP) :: local_charge
         TYPE(environ_density), POINTER :: electrons, ions, externals, additional
+        TYPE(environ_density), TARGET :: unused
         !
         CHARACTER(LEN=80) :: routine = 'update_environ_charges'
         !
@@ -221,13 +222,15 @@ CONTAINS
         this%number = 0
         this%charge = 0.D0
         !
-        ! a component that is not included is replaced by the total, which is then
-        ! not read
+        ! Components that are not included are replaced by an array of one element,
+        ! which is not read
         !
-        electrons => this%density
-        ions => this%density
-        externals => this%density
-        additional => this%density
+        ALLOCATE (unused%of_r(1))
+        !
+        electrons => unused
+        ions => unused
+        externals => unused
+        additional => unused
         !
         IF (this%include_electrons) THEN
             !
