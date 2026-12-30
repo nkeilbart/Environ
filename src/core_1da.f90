@@ -35,7 +35,7 @@ MODULE class_core_1da
     !------------------------------------------------------------------------------------
     !
     USE class_io, ONLY: io
-    USE env_mp, ONLY: env_mp_sum
+    USE env_mp, ONLY: env_mp_sum, env_mp_max
     !
     USE environ_param, ONLY: DP, e2, K_BOLTZMANN_RY, pi, tpi, fpi, madelung
     !
@@ -840,7 +840,8 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Compute value of the reference potential at the boundary with electrolyte
             !
-            CALL gcs_boundary_kernel(nnr, this%pdim, this%x, pfact, const, charge, &
+            CALL gcs_boundary_kernel(nnr, v%cell%ir_end, this%pdim, this%x, pfact, &
+                                     const, charge, &
                                      dipole(slab_axis), ez, xstern, v%of_r, vbound, &
                                      icount)
             !
@@ -1108,7 +1109,8 @@ CONTAINS
             ! Compute value of the reference potential at the boundary with the
             ! semiconductor
             !
-            CALL gcs_boundary_kernel(nnr, this%pdim, this%x, pfact, const, charge, &
+            CALL gcs_boundary_kernel(nnr, v%cell%ir_end, this%pdim, this%x, pfact, &
+                                     const, charge, &
                                      dipole(slab_axis), ez, xstern, v%of_r, vbound, &
                                      icount)
             !
@@ -1313,8 +1315,9 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Find the edge of the slab, and the average of the corrected potential on it
             !
-            CALL msgcs_edge_kernel(nnr, this%pdim, this%x, fact, const, charge, &
-                                   dipole(slab_axis), v%of_r, v_edge, icount)
+            CALL msgcs_edge_kernel(nnr, v%cell%ir_end, this%pdim, this%x, fact, const, &
+                                   charge, dipole(slab_axis), v%of_r, comm, v_edge, &
+                                   icount)
             !
             CALL env_mp_sum(icount, comm)
             !
@@ -1746,13 +1749,13 @@ CONTAINS
     !! and number of those points
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE gcs_boundary_kernel(nnr, pdim, x, pfact, const, charge, ds, ez, xstern, &
-                                   v, vbound, icount)
+    SUBROUTINE gcs_boundary_kernel(nnr, ir_end, pdim, x, pfact, const, charge, ds, ez, &
+                                   xstern, v, vbound, icount)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
-        INTEGER, INTENT(IN) :: nnr, pdim
+        INTEGER, INTENT(IN) :: nnr, ir_end, pdim
         REAL(DP), INTENT(IN) :: x(pdim, nnr), v(nnr)
         REAL(DP), INTENT(IN) :: pfact, const, charge, ds, ez, xstern
         !
@@ -1768,7 +1771,7 @@ CONTAINS
         icount = 0
         !
         !$acc parallel loop copyin(x, v) private(t) reduction(+:vbound, icount)
-        DO i = 1, nnr
+        DO i = 1, ir_end
             !
             IF (ABS(x(1, i)) >= xstern) THEN
                 t = -charge * x(1, i)**2 + 2.D0 * ds * x(1, i)
@@ -1975,16 +1978,16 @@ CONTAINS
     !!
     !!     v + pfact * (-charge * x**2 + 2 * ds * x) + const
     !!
-    !! over the points within 0.1 of the largest x of the process, and their number
+    !! over the points within 0.1 of the largest x, and their number
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE msgcs_edge_kernel(nnr, pdim, x, pfact, const, charge, ds, v, v_edge, &
-                                 icount)
+    SUBROUTINE msgcs_edge_kernel(nnr, ir_end, pdim, x, pfact, const, charge, ds, v, &
+                                 comm, v_edge, icount)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
-        INTEGER, INTENT(IN) :: nnr, pdim
+        INTEGER, INTENT(IN) :: nnr, ir_end, pdim, comm
         REAL(DP), INTENT(IN) :: x(pdim, nnr), v(nnr)
         REAL(DP), INTENT(IN) :: pfact, const, charge, ds
         !
@@ -1999,15 +2002,17 @@ CONTAINS
         max_axis = 0.0
         !
         !$acc parallel loop copyin(x) reduction(max:max_axis)
-        DO i = 1, nnr
+        DO i = 1, ir_end
             max_axis = MAX(max_axis, x(1, i))
         END DO
+        !
+        CALL env_mp_max(max_axis, comm)
         !
         v_edge = 0.D0
         icount = 0
         !
         !$acc parallel loop copyin(x, v) private(t) reduction(+:v_edge, icount)
-        DO i = 1, nnr
+        DO i = 1, ir_end
             !
             IF (max_axis - x(1, i) <= 0.1) THEN
                 t = -charge * x(1, i)**2 + 2.D0 * ds * x(1, i)
