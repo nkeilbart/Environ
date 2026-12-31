@@ -229,6 +229,7 @@ CONTAINS
         TYPE(environ_density), INTENT(INOUT) :: v
         TYPE(environ_semiconductor), OPTIONAL, INTENT(INOUT) :: semiconductor
         !
+        REAL(DP) :: charge, dipole(3), quadrupole(3)
         TYPE(environ_density) :: local
         !
         CHARACTER(LEN=80) :: routine = 'poisson_density'
@@ -246,6 +247,89 @@ CONTAINS
         IF (.NOT. this%cores%has_corrections) THEN
             !
             CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! The parabolic correction only needs the multipoles of the charges: they are
+        ! computed before the potential, which can then be computed in place and
+        ! corrected, on the device when the fields are there
+        !
+        IF (this%corrections_method == 'parabolic') THEN
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vperiodic_add(charge, dipole, quadrupole, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! The same holds for the Gouy-Chapman-Stern correction, which also reads the
+        ! potential it corrects
+        !
+        IF (this%corrections_method == 'gcs') THEN
+            !
+            IF (.NOT. PRESENT(electrolyte)) &
+                CALL io%error(routine, "Missing electrolyte for the gcs correction", 1)
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vgcs_add(electrolyte%base, charge, dipole, &
+                                                      quadrupole, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! And for the Mott-Schottky correction
+        !
+        IF (this%corrections_method == 'ms') THEN
+            !
+            IF (.NOT. PRESENT(semiconductor)) &
+                CALL io%error(routine, "Missing semiconductor for the ms correction", 1)
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vms_add(semiconductor%base, charge, dipole, &
+                                                     quadrupole, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! And for the combined Mott-Schottky and Gouy-Chapman-Stern correction
+        !
+        IF (this%corrections_method == 'ms-gcs') THEN
+            !
+            IF (.NOT. PRESENT(semiconductor)) &
+                CALL io%error(routine, "Missing semiconductor for the ms-gcs correction", 1)
+            !
+            IF (.NOT. PRESENT(electrolyte)) &
+                CALL io%error(routine, "Missing electrolyte for the ms-gcs correction", 1)
+            !
+            CALL this%cores%corrections%calc_vperiodic_moments(charges, charge, dipole, &
+                                                               quadrupole)
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            CALL this%cores%corrections%calc_vms_gcs_add(electrolyte%base, &
+                                                         semiconductor%base, charge, &
+                                                         dipole, quadrupole, v)
             !
             RETURN
             !

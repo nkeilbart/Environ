@@ -311,6 +311,7 @@ solver_direct.o : gradient.o
 solver_direct.o : io.o
 solver_direct.o : semiconductor.o
 solver_direct.o : solver.o
+solver_fixedpoint.o : ../UtilXlib/mp.o
 solver_fixedpoint.o : charges.o
 solver_fixedpoint.o : constants.o
 solver_fixedpoint.o : core_container.o

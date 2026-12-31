@@ -40,6 +40,7 @@ MODULE env_mp
     !
     USE mp, ONLY: env_mp_bcast => mp_bcast, &
                   env_mp_sum => mp_sum, &
+                  env_mp_max => mp_max, &
                   env_mp_rank => mp_rank, &
                   env_mp_size => mp_size
     !

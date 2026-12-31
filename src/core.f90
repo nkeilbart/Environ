@@ -102,16 +102,21 @@ MODULE class_core
         ! Corrections
         !
         PROCEDURE :: calc_vperiodic
+        PROCEDURE :: calc_vperiodic_moments
+        PROCEDURE :: calc_vperiodic_add
         PROCEDURE :: calc_grad_vperiodic
         PROCEDURE :: calc_fperiodic
         !
         PROCEDURE :: calc_vgcs
+        PROCEDURE :: calc_vgcs_add
         PROCEDURE :: calc_grad_vgcs
         !
         PROCEDURE :: calc_vms
+        PROCEDURE :: calc_vms_add
         PROCEDURE :: calc_grad_vms
         !
         PROCEDURE :: calc_vms_gcs
+        PROCEDURE :: calc_vms_gcs_add
         PROCEDURE :: calc_grad_vms_gcs
         !
         GENERIC :: potential => calc_vperiodic, calc_vgcs, calc_vms, calc_vms_gcs
@@ -515,6 +520,50 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vperiodic_moments(this, charges, charge, dipole, quadrupole)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: charges
+        !
+        REAL(DP), INTENT(OUT) :: charge, dipole(3), quadrupole(3)
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vperiodic_moments'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vperiodic_moments
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vperiodic_add(this, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vperiodic_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vperiodic_add
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
     SUBROUTINE calc_grad_vperiodic(this, charges, grad_v)
         !--------------------------------------------------------------------------------
         !
@@ -584,6 +633,29 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vgcs_add(this, electrolyte, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_electrolyte_base), INTENT(IN) :: electrolyte
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vgcs_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vgcs_add
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
     SUBROUTINE calc_grad_vgcs(this, electrolyte, charges, grad_v)
         !--------------------------------------------------------------------------------
         !
@@ -626,6 +698,29 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_vms
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vms_add(this, semiconductor, charge, dipole, quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_semiconductor_base), INTENT(IN) :: semiconductor
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vms_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vms_add
     !------------------------------------------------------------------------------------
     !>
     !!
@@ -673,6 +768,31 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_vms_gcs
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_vms_gcs_add(this, electrolyte, semiconductor, charge, dipole, &
+                                quadrupole, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_electrolyte_base), INTENT(IN) :: electrolyte
+        REAL(DP), INTENT(IN) :: charge, dipole(3), quadrupole(3)
+        !
+        TYPE(environ_density), INTENT(INOUT) :: v
+        TYPE(environ_semiconductor_base), INTENT(INOUT) :: semiconductor
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_vms_gcs_add'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_vms_gcs_add
     !------------------------------------------------------------------------------------
     !>
     !!

@@ -143,6 +143,70 @@ What this would and would not achieve:
 - On the GPU the result still would not be bit-for-bit equal to the CPU result,
   because `EXP` and the error function are evaluated by different code.
 
+## The parabolic correction reads stored displacements
+
+The kernels of the parabolic periodic-boundary correction (`src/core_1da.f90`,
+`parabolic_*_kernel`) do not follow the choice made above. They read the displacement
+of each grid point from the origin of the correction from the stored array `x`, on
+the CPU and on the device, where `update_origin` keeps a copy of it: 8 bytes per grid
+point for a slab, 24 for an isolated system.
+
+The reason is that this correction is discontinuous half a cell away from its origin.
+A grid point that lies on that plane has two periodic images at the same distance,
+and a displacement recomputed from the index can differ from the stored one in the
+last digit and select the other image. A first version that computed the positions
+on the device differed from the original at such points by up to 12 percent of the
+largest value of the potential (71 of 1619 calls over the test suites), which is not
+a rounding difference. The functions of the first section are continuous at their
+cutoff to within exp(-25), so they do not have this problem.
+
+Measured against the original array expressions, in the same run, on the points
+owned by the process (both test suites, plus two inputs that combine the fixed-point
+solver with the correction, isolated and slab, for the gradient):
+
+| Quantity | CPU (gfortran 15.2) | GPU (nvfortran 26.11) |
+|---|---|---|
+| Correction of the potential | identical | identical |
+| Multipoles of the charges | identical | 5e-12 relative |
+| Correction of the gradient | 2e-16 relative | 1e-16 relative |
+
+On the device the multipoles are sums in a different order. For a slab only the
+component of the dipole and of the quadrupole along the axis is computed there, the
+only one the correction uses. The last-digit difference of the gradient is present
+on both builds and was not traced further; the arithmetic is the same, and the
+multiplication and the addition that were in separate loops are now in one.
+
+The Gouy-Chapman-Stern correction (`gcs_*_kernel`) is built on the parabolic one and
+reads the same stored displacements. Against the original routines, in the same run
+(the two runs of `tests/pw_gcs` and the same two with `electrolyte_linearized`
+switched): potential within 1e-16 relative on the CPU (identical in all but one
+call) and 4e-16 on the GPU; gradient within 1e-17 on the CPU and 2e-19 on the GPU.
+On the device the average of the potential beyond the boundary with the electrolyte
+is a sum in a different order, and `EXP` and `LOG` are those of the device.
+
+The Mott-Schottky correction (`ms_potential_kernel`, and the parabolic kernel for
+its gradient) is treated in the same way. Against the original routines, in the same
+run (the two runs of `tests/pw_ms`): potential identical on the CPU and within 2e-16
+relative on the GPU; gradient within 2e-16 on the CPU and 1e-17 on the GPU. The
+combined Mott-Schottky and Gouy-Chapman-Stern correction (`ms-gcs`) is treated in
+the same way (`msgcs_*_kernel`, and the parabolic kernel for its gradient); the
+quantities of the Mott-Schottky model that follow are still computed on the host from
+the corrected potential. Against the original expressions, in the same run, on the
+`ms_gcs` example (`examples/qe/pw/ms_gcs`), the only input that uses it: potential
+identical on the CPU and within 1e-16 relative on the GPU, gradient within 2e-16 and
+2e-17, multipoles identical and within 6e-14.
+
+The gradient of the `ms-gcs` correction has no dipole term. The original routine
+declared its dipole with bounds `0:3` and read element `slab_axis`, which the
+multipoles never set for a slab along z: it was zero with both compilers, so the term
+was absent in practice, and the example was produced that way. With the dipole term
+(bounds `1:3`) the example converges to about -49 V instead of -0.22 V. The kernel is
+now called with an explicit zero. Whether the term should be there is a question
+about the model, not about this port.
+
+The array `x` is now set to zero when it is allocated. Its elements for the points
+that are not physical, or not owned by the process, were never assigned before.
+
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by
@@ -164,6 +228,17 @@ This predates the kernels and does not come from Environ:
 
 Consequences: CPU energies of two commits can only be compared down to about 1e-6 Ry
 with a normal build. Element-by-element checks made inside one run are not affected.
+
+### An example where it shows: `ms_gcs`
+
+The `ms_gcs` example converges its SCF to 1e-12 and then adjusts the charge of the
+slab in an outer loop until two Fermi levels match. Last-digit differences change the
+number of outer steps. Four runs of the same CPU binary (4 ranks) took 3 to 5 SCF
+runs and ended at -0.219, -0.226, -0.225 and -0.228 V; the first SCF energy was the
+same in all of them. With `FFTW_ESTIMATE` four runs were identical in every energy,
+every step count and the final potential (-0.22501498 V). The reference output
+shipped with the example (-0.229 V) is one sample of such a spread. The GPU build
+gives the same result at every run.
 
 ### Workaround for validation runs
 
