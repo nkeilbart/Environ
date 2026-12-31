@@ -55,7 +55,7 @@ MODULE boundary_tools
     !
     PRIVATE
     !
-    PUBLIC :: calc_dsurface_no_pre
+    PUBLIC :: calc_dsurface_no_pre, bound_tol
     !
     PUBLIC :: calc_partial_of_boundary
     !

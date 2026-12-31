@@ -49,6 +49,8 @@ MODULE class_cell
     !
     PRIVATE
     !
+    PUBLIC :: cell_grid_distance, cell_box_index, cell_box_owned, cell_box_contains
+    !
     !------------------------------------------------------------------------------------
     !>
     !! A simulation cell
@@ -127,6 +129,9 @@ MODULE class_cell
         PROCEDURE :: get_min_distance
         PROCEDURE :: ir2ijk
         PROCEDURE :: ir2coords
+        PROCEDURE :: grid_parameters
+        PROCEDURE :: grid_box
+        PROCEDURE :: grid_boxes_overlap
         PROCEDURE :: map_to_gridx
         PROCEDURE :: planar_average
         PROCEDURE :: running_average
@@ -686,6 +691,391 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE ir2coords
+    !------------------------------------------------------------------------------------
+    !>
+    !! Returns the parameters that cell_grid_distance needs to locate the points of
+    !! the real-space grid of this process
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE grid_parameters(this, ngrid, step)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_cell), INTENT(IN) :: this
+        !
+        INTEGER, INTENT(OUT) :: ngrid(8)
+        REAL(DP), INTENT(OUT) :: step(3)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        ngrid(1) = this%nrx(1)
+        ngrid(2) = this%dfft%my_nr2p
+        ngrid(3) = this%j0
+        ngrid(4) = this%k0
+        ngrid(5:7) = this%nr
+        ngrid(8) = this%dfft%my_nr3p
+        !
+        step(1) = this%in1
+        step(2) = this%in2
+        step(3) = this%in3
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE grid_parameters
+    !------------------------------------------------------------------------------------
+    !>
+    !! Returns a box of grid indices that contains every grid point within radius of
+    !! pos or of any of its periodic images: along direction l the indices are
+    !! MODULO(lo(l) + m, nr(l)) for m = 0, ..., cnt(l) - 1, each index once.
+    !!
+    !! A point at displacement r from an image of pos has fractional coordinates that
+    !! differ from those of pos by at most |r| times the norm of the corresponding
+    !! reciprocal vector (whatever the shape of the cell), which gives the half width
+    !! of the box. The box is padded by one point on each side against rounding, and
+    !! covers the whole direction as soon as it would wrap onto itself. Functions
+    !! that are not centered on a point (dim /= 0) extend over the whole cell.
+    !!
+    !! The box only selects which points are visited: the caller still applies its
+    !! own test on the distance, so a box that is larger than needed changes nothing.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE grid_box(this, pos, radius, dim, lo, cnt)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_cell), INTENT(IN) :: this
+        REAL(DP), INTENT(IN) :: pos(3), radius
+        INTEGER, INTENT(IN) :: dim
+        !
+        INTEGER, INTENT(OUT) :: lo(3), cnt(3)
+        !
+        INTEGER :: l, n
+        REAL(DP) :: c, h
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO l = 1, 3
+            n = this%nr(l)
+            !
+            !----------------------------------------------------------------------------
+            ! Default: the whole direction
+            !
+            lo(l) = 0
+            cnt(l) = n
+            !
+            IF (dim /= 0) CYCLE
+            !
+            !----------------------------------------------------------------------------
+            ! Position of the center and half width of the box, in grid points
+            !
+            c = (pos(1) - this%origin(1)) * this%bg(1, l) + &
+                (pos(2) - this%origin(2)) * this%bg(2, l) + &
+                (pos(3) - this%origin(3)) * this%bg(3, l)
+            !
+            c = (c - FLOOR(c)) * DBLE(n)
+            !
+            h = radius * SQRT(this%bg(1, l)**2 + this%bg(2, l)**2 + this%bg(3, l)**2) * &
+                DBLE(n)
+            !
+            !----------------------------------------------------------------------------
+            ! Keep the whole direction unless the padded box is safely smaller than
+            ! it; written so that a NaN in c or h also keeps the whole direction
+            !
+            IF (.NOT. (c >= 0.D0 .AND. c <= DBLE(n))) CYCLE
+            !
+            IF (.NOT. (h >= 0.D0 .AND. 2.D0 * h + 4.D0 < DBLE(n))) CYCLE
+            !
+            lo(l) = FLOOR(c - h) - 1
+            cnt(l) = CEILING(c + h) + 1 - lo(l) + 1
+            !
+            IF (cnt(l) >= n) THEN
+                lo(l) = 0
+                cnt(l) = n
+            ELSE
+                lo(l) = MODULO(lo(l), n)
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE grid_box
+    !------------------------------------------------------------------------------------
+    !>
+    !! True unless the two boxes of grid indices (see grid_box) have no grid point in
+    !! common. Along each direction a box is a range of indices on a ring of nr
+    !! points; two ranges are disjoint only if neither contains the start of the
+    !! other. The boxes share no point if they are disjoint along any direction.
+    !!
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION grid_boxes_overlap(this, lo1, cnt1, lo2, cnt2)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_cell), INTENT(IN) :: this
+        INTEGER, INTENT(IN) :: lo1(3), cnt1(3), lo2(3), cnt2(3)
+        !
+        INTEGER :: l, n
+        !
+        !--------------------------------------------------------------------------------
+        !
+        grid_boxes_overlap = .TRUE.
+        !
+        DO l = 1, 3
+            n = this%nr(l)
+            !
+            IF (cnt1(l) >= n .OR. cnt2(l) >= n) CYCLE
+            !
+            IF (MODULO(lo2(l) - lo1(l), n) < cnt1(l)) CYCLE
+            !
+            IF (MODULO(lo1(l) - lo2(l), n) < cnt2(l)) CYCLE
+            !
+            grid_boxes_overlap = .FALSE.
+            !
+            EXIT
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION grid_boxes_overlap
+    !------------------------------------------------------------------------------------
+    !>
+    !! Index, in the real-space grid of this process, of point (m1, m2, m3) of a box
+    !! returned by grid_box, or 0 if the point belongs to another process (see
+    !! grid_parameters for ngrid). Inverse of ir2ijk.
+    !!
+    !------------------------------------------------------------------------------------
+    INTEGER FUNCTION cell_box_index(m1, m2, m3, lo, ngrid)
+        !--------------------------------------------------------------------------------
+        !$acc routine seq
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: m1, m2, m3, lo(3), ngrid(8)
+        !
+        INTEGER :: i, j, k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        i = MODULO(lo(1) + m1, ngrid(5))
+        j = MODULO(lo(2) + m2, ngrid(6)) - ngrid(3)
+        k = MODULO(lo(3) + m3, ngrid(7)) - ngrid(4)
+        !
+        IF (j < 0 .OR. j >= ngrid(2) .OR. k < 0 .OR. k >= ngrid(8)) THEN
+            cell_box_index = 0
+        ELSE
+            cell_box_index = 1 + i + ngrid(1) * (j + ngrid(2) * k)
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION cell_box_index
+    !------------------------------------------------------------------------------------
+    !>
+    !! Range first(l), ..., last(l) of the offsets m along each direction of a box
+    !! returned by grid_box outside of which no point belongs to this process (see
+    !! grid_parameters for ngrid), so that the work of a process follows the points it
+    !! owns and not the size of the box. The points a process owns along a direction
+    !! may be two separate parts of the box; the range then holds both, and
+    !! cell_box_index still rejects the points in between.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_box_owned(lo, cnt, ngrid, first, last)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: lo(3), cnt(3), ngrid(8)
+        !
+        INTEGER, INTENT(OUT) :: first(3), last(3)
+        !
+        INTEGER :: l, n, start, own, a, b, shift
+        !
+        !--------------------------------------------------------------------------------
+        !
+        first(1) = 0
+        last(1) = cnt(1) - 1
+        !
+        DO l = 2, 3
+            n = ngrid(4 + l)
+            start = ngrid(1 + l) ! first index owned by this process
+            !
+            IF (l == 2) THEN
+                own = ngrid(2)
+            ELSE
+                own = ngrid(8)
+            END IF
+            !
+            first(l) = 0
+            last(l) = -1 ! empty range: no iterations
+            !
+            IF (own <= 0) CYCLE
+            !
+            first(l) = cnt(l)
+            !
+            shift = MODULO(start - lo(l), n)
+            !
+            !----------------------------------------------------------------------------
+            ! The owned indices start at offset shift, or one period before
+            !
+            a = shift
+            b = MIN(shift + own, cnt(l)) - 1
+            !
+            IF (a <= b) THEN
+                first(l) = MIN(first(l), a)
+                last(l) = MAX(last(l), b)
+            END IF
+            !
+            a = MAX(shift - n, 0)
+            b = MIN(shift - n + own, cnt(l)) - 1
+            !
+            IF (a <= b) THEN
+                first(l) = MIN(first(l), a)
+                last(l) = MAX(last(l), b)
+            END IF
+            !
+            IF (last(l) < 0) first(l) = 0 ! empty range: no iterations
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_box_owned
+    !------------------------------------------------------------------------------------
+    !>
+    !! True if point (m1, m2, m3) of the box that starts at lo is also a point of the
+    !! box (lo2, cnt2), both returned by grid_box (see grid_parameters for ngrid).
+    !! Along each direction a box is a range of indices on a ring of nr points.
+    !!
+    !! A function is constant beyond its cutoff, and its box holds every point within
+    !! the cutoff, so this integer test tells where another function does not have
+    !! to be evaluated, without computing a distance.
+    !!
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION cell_box_contains(m1, m2, m3, lo, lo2, cnt2, ngrid)
+        !--------------------------------------------------------------------------------
+        !$acc routine seq
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: m1, m2, m3, lo(3), lo2(3), cnt2(3), ngrid(8)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        cell_box_contains = &
+            MODULO(MODULO(lo(1) + m1, ngrid(5)) - lo2(1), ngrid(5)) < cnt2(1) .AND. &
+            MODULO(MODULO(lo(2) + m2, ngrid(6)) - lo2(2), ngrid(6)) < cnt2(2) .AND. &
+            MODULO(MODULO(lo(3) + m3, ngrid(7)) - lo2(3), ngrid(7)) < cnt2(3)
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION cell_box_contains
+    !------------------------------------------------------------------------------------
+    !>
+    !! Minimum-image displacement r, and its square modulus r2, of grid point ir from
+    !! pos, for a function of dimensionality dim along axis.
+    !!
+    !! Same quantity as get_min_distance, but it only takes plain arguments (see
+    !! grid_parameters), so that it can be called for every grid point inside an
+    !! OpenACC region: the position of the point is computed from its index as in
+    !! ir2coords instead of being read from the stored coordinates.
+    !!
+    !! The operations are not in the same order as in get_min_distance, so the two
+    !! agree up to rounding, not bit for bit. Doc/gpu-kernels.md gives the measured
+    !! differences and the steps to read the stored coordinates instead.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_grid_distance(ir, ngrid, step, at, bg, origin, corners, dim, axis, &
+                                  pos, r, r2, physical)
+        !--------------------------------------------------------------------------------
+        !$acc routine seq
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: ir, ngrid(8), dim, axis
+        REAL(DP), INTENT(IN) :: step(3), at(3, 3), bg(3, 3), origin(3), corners(3, 8)
+        REAL(DP), INTENT(IN) :: pos(3)
+        !
+        REAL(DP), INTENT(OUT) :: r(3), r2
+        LOGICAL, INTENT(OUT) :: physical
+        !
+        INTEGER :: i, j, k, l, idx
+        REAL(DP) :: s(3), t(3), rmin(3), r2min
+        !
+        !--------------------------------------------------------------------------------
+        ! Convert single ir index to i, j, k
+        !
+        idx = ir - 1
+        k = idx / (ngrid(1) * ngrid(2))
+        idx = idx - (ngrid(1) * ngrid(2)) * k
+        k = k + ngrid(4)
+        j = idx / ngrid(1)
+        idx = idx - ngrid(1) * j
+        j = j + ngrid(3)
+        i = idx
+        !
+        physical = i < ngrid(5) .AND. j < ngrid(6) .AND. k < ngrid(7)
+        ! check if current point was generated for optimization of fft grids
+        !
+        r = 0.D0
+        r2 = 0.D0
+        !
+        IF (.NOT. physical) RETURN
+        !
+        !--------------------------------------------------------------------------------
+        ! Displacement from pos
+        !
+        DO l = 1, 3
+            !
+            r(l) = DBLE(i) * step(1) * at(l, 1) + &
+                   DBLE(j) * step(2) * at(l, 2) + &
+                   DBLE(k) * step(3) * at(l, 3)
+            !
+            r(l) = r(l) + origin(l)
+            r(l) = r(l) - pos(l)
+        END DO
+        !
+        IF (dim == 1) THEN
+            r(axis) = 0.D0
+        ELSE IF (dim == 2) THEN
+            !
+            DO l = 1, 3
+                IF (l /= axis) r(l) = 0.D0
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Minimum image convention
+        !
+        DO l = 1, 3
+            s(l) = r(1) * bg(1, l) + r(2) * bg(2, l) + r(3) * bg(3, l)
+            s(l) = s(l) - FLOOR(s(l))
+        END DO
+        !
+        DO l = 1, 3
+            r(l) = at(l, 1) * s(1) + at(l, 2) * s(2) + at(l, 3) * s(3)
+        END DO
+        !
+        rmin = r
+        r2min = r(1) * r(1) + r(2) * r(2) + r(3) * r(3)
+        !
+        DO l = 2, 8
+            t(1) = r(1) + corners(1, l)
+            t(2) = r(2) + corners(2, l)
+            t(3) = r(3) + corners(3, l)
+            r2 = t(1) * t(1) + t(2) * t(2) + t(3) * t(3)
+            !
+            IF (r2 < r2min) THEN
+                rmin = t
+                r2min = r2
+            END IF
+            !
+        END DO
+        !
+        r = rmin
+        r2 = r2min
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_grid_distance
     !------------------------------------------------------------------------------------
     !>
     !! Map array onto parallelization-optimized grid

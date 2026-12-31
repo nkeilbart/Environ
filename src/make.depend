@@ -185,6 +185,7 @@ function_erfc.o : gradient.o
 function_erfc.o : hessian.o
 function_erfc.o : io.o
 function_erfc.o : tools_math.o
+function_gaussian.o : cell.o
 function_gaussian.o : constants.o
 function_gaussian.o : density.o
 function_gaussian.o : function.o

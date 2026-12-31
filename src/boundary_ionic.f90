@@ -100,6 +100,7 @@ MODULE class_boundary_ionic
         PROCEDURE :: dboundary_dions => calc_dboundary_dions
         !
         PROCEDURE :: fa_dboundary_dions => calc_field_aware_dboundary_dions
+        PROCEDURE :: force_of_dboundary_dions => calc_force_of_dboundary_dions
         PROCEDURE :: ion_field_partial => calc_ion_field_partial
         !
         PROCEDURE, PRIVATE :: set_soft_spheres
@@ -351,6 +352,8 @@ CONTAINS
         CLASS(environ_boundary_ionic), TARGET, INTENT(INOUT) :: this
         !
         INTEGER :: i, j, count
+        LOGICAL :: lproduct
+        CHARACTER(LEN=80) :: method
         !
         TYPE(environ_density), ALLOCATABLE :: local(:)
         TYPE(environ_gradient), ALLOCATABLE :: gradloc(:)
@@ -380,7 +383,26 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Generate boundary derivatives, if needed
             !
-            IF (nh) THEN
+            ! With the 'lowmem' method and soft spheres that are plain error functions,
+            ! the boundary and its derivatives are accumulated sphere by sphere on the
+            ! boxes of grid points that the spheres reach (erfc_product_boundary),
+            ! without a hessian on the host. Solvent-aware boundaries need that
+            ! hessian and use the original procedure.
+            !
+            lproduct = .FALSE.
+            !
+            IF (this%derivatives_method == 'lowmem' .AND. .NOT. this%solvent_aware) THEN
+                !
+                SELECT TYPE (spheres => this%soft_spheres%array)
+                    !
+                TYPE IS (environ_function_erfc)
+                    lproduct = erfc_product_supported(spheres)
+                    !
+                END SELECT
+                !
+            END IF
+            !
+            IF (nh .AND. .NOT. lproduct) THEN
                 !
                 IF (this%solvent_aware) THEN
                     hess => this%hessian
@@ -393,7 +415,46 @@ CONTAINS
                 !
             END IF
             !
-            SELECT CASE (this%derivatives_method)
+            method = this%derivatives_method
+            !
+            IF (lproduct) method = 'product'
+            !
+            SELECT CASE (method)
+                !
+            CASE ('product')
+                !
+                SELECT TYPE (spheres => this%soft_spheres%array)
+                    !
+                TYPE IS (environ_function_erfc)
+                    !
+                    IF (nh .AND. nl) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, lapl%of_r, dsurf%of_r)
+                        !
+                    ELSE IF (nh) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, dsurf=dsurf%of_r)
+                        !
+                    ELSE IF (nl) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, lapl%of_r)
+                        !
+                    ELSE IF (ng) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r)
+                        !
+                    ELSE
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r)
+                        !
+                    END IF
+                    !
+                END SELECT
+                !
                 !
             CASE ('fft')
                 !
@@ -627,7 +688,7 @@ CONTAINS
                     !
                     IF (this%solvent_aware) THEN
                         hess%of_r = -hess%of_r
-                    ELSE
+                    ELSE IF (.NOT. lproduct) THEN
                         !
                         CALL hess%destroy()
                         !
@@ -665,6 +726,7 @@ CONTAINS
         INTEGER, POINTER :: nat
         !
         INTEGER :: i, j
+        LOGICAL :: done
         TYPE(environ_density) :: denlocal
         !
         CHARACTER(LEN=80) :: routine = 'calc_dboundary_dions'
@@ -680,26 +742,119 @@ CONTAINS
         IF (this%soft_spheres%number == 0) &
             CALL io%error(routine, "Missing details of ionic boundary", 1)
         !
-        CALL this%soft_spheres%array(index)%gradient(partial, .TRUE.)
+        !--------------------------------------------------------------------------------
+        ! Soft spheres (error functions centered on the ions): the gradient of the
+        ! sphere of this ion times the other spheres is computed in one go, only
+        ! where the gradient does not vanish and only with the spheres that reach
+        ! that region
         !
-        CALL denlocal%init(partial%cell)
+        done = .FALSE.
         !
-        DO i = 1, nat
+        SELECT TYPE (spheres => this%soft_spheres%array)
             !
-            IF (i == index) CYCLE
+        TYPE IS (environ_function_erfc)
             !
-            CALL this%soft_spheres%array(i)%density(denlocal, .TRUE.)
+            IF (ALL(spheres%dim == 0)) THEN
+                !
+                CALL erfc_gradient_times_others(spheres, index, partial%cell, &
+                                                partial%of_r)
+                !
+                done = .TRUE.
+            END IF
             !
-            DO j = 1, 3
-                partial%of_r(j, :) = partial%of_r(j, :) * denlocal%of_r
+        END SELECT
+        !
+        !--------------------------------------------------------------------------------
+        ! Any other kind of function: generate each of them over the whole grid
+        !
+        IF (.NOT. done) THEN
+            !
+            CALL this%soft_spheres%array(index)%gradient(partial, .TRUE.)
+            !
+            CALL denlocal%init(partial%cell)
+            !
+            DO i = 1, nat
+                !
+                IF (i == index) CYCLE
+                !
+                CALL this%soft_spheres%array(i)%density(denlocal, .TRUE.)
+                !
+                DO j = 1, 3
+                    partial%of_r(j, :) = partial%of_r(j, :) * denlocal%of_r
+                END DO
+                !
             END DO
             !
-        END DO
-        !
-        CALL denlocal%destroy()
+            CALL denlocal%destroy()
+            !
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dboundary_dions
+    !------------------------------------------------------------------------------------
+    !>
+    !! Contribution to the force on ion index of an energy term with functional
+    !! derivative de_dboundary with respect to the boundary (see class_boundary).
+    !!
+    !! For soft spheres that are error functions centered on the ions, and without
+    !! field-aware scaling, the integral is accumulated where the derivative of the
+    !! boundary is computed, on the box of grid points of the sphere of the ion, and
+    !! partial is not used.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_of_dboundary_dions(this, index, de_dboundary, partial, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary_ionic), INTENT(INOUT) :: this
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_density), INTENT(IN) :: de_dboundary
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: partial
+        REAL(DP), INTENT(OUT) :: force(3)
+        !
+        LOGICAL :: done
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_force_of_dboundary_dions'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (.NOT. ASSOCIATED(de_dboundary%cell, this%scaled%cell)) &
+            CALL io%error(routine, "Inconsistent domains", 1)
+        !
+        done = .FALSE.
+        !
+        IF (.NOT. this%field_aware) THEN
+            !
+            SELECT TYPE (spheres => this%soft_spheres%array)
+                !
+            TYPE IS (environ_function_erfc)
+                !
+                IF (ALL(spheres%dim == 0)) THEN
+                    !
+                    CALL erfc_gradient_times_others_integral(spheres, index, &
+                                                             de_dboundary%cell, &
+                                                             de_dboundary%of_r, force)
+                    !
+                    done = .TRUE.
+                END IF
+                !
+            END SELECT
+            !
+        END IF
+        !
+        IF (.NOT. done) THEN
+            !
+            CALL this%dboundary_dions(index, partial)
+            !
+            IF (this%field_aware) CALL this%fa_dboundary_dions(index, partial)
+            !
+            force = partial%scalar_product_density(de_dboundary)
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_force_of_dboundary_dions
     !------------------------------------------------------------------------------------
     !>
     !! Computes the functional derivative of the boundary w.r.t the ionic positions

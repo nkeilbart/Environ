@@ -161,6 +161,7 @@ MODULE class_boundary
         PROCEDURE :: sa_de_dboundary => calc_solvent_aware_de_dboundary
         PROCEDURE :: dboundary_dions => calc_dboundary_dions
         PROCEDURE :: fa_dboundary_dions => calc_field_aware_dboundary_dions
+        PROCEDURE :: force_of_dboundary_dions => calc_force_of_dboundary_dions
         PROCEDURE :: ion_field_partial => calc_ion_field_partial
         !
         !--------------------------------------------------------------------------------
@@ -686,6 +687,39 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_field_aware_dboundary_dions
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates the contribution to the force on ion index of an energy term with
+    !! functional derivative de_dboundary with respect to the boundary: the integral
+    !! of de_dboundary times the derivative of the boundary with respect to the
+    !! position of the ion. partial is work space.
+    !!
+    !! This is the general procedure; a boundary may override it when it can compute
+    !! the integral without building the derivative on the grid.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_of_dboundary_dions(this, index, de_dboundary, partial, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary), INTENT(INOUT) :: this
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_density), INTENT(IN) :: de_dboundary
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: partial
+        REAL(DP), INTENT(OUT) :: force(3)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL this%dboundary_dions(index, partial)
+        !
+        IF (this%field_aware) CALL this%fa_dboundary_dions(index, partial)
+        !
+        force = partial%scalar_product_density(de_dboundary)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_force_of_dboundary_dions
     !------------------------------------------------------------------------------------
     !>
     !! Computes the derivative of the flux due to the ions w.r.t ionic position
