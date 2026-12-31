@@ -211,7 +211,7 @@ CONTAINS
         INTEGER, OPTIONAL, INTENT(IN) :: unit
         !
         INTEGER :: local_unit
-        LOGICAL :: tend
+        LOGICAL :: tend, terr
         !
         CHARACTER(LEN=256) :: input_line
         CHARACTER(LEN=80) :: card
@@ -227,9 +227,16 @@ CONTAINS
             local_unit = 5
         END IF
         !
-        CALL env_read_line(local_unit, input_line, end_of_file=tend)
+        !--------------------------------------------------------------------------------
+        ! Read cards, in any order, until the end of the file
         !
-        IF (.NOT. tend) THEN
+        DO
+            CALL env_read_line(local_unit, input_line, end_of_file=tend, error=terr)
+            !
+            IF (tend) EXIT
+            !
+            IF (terr) CALL io%error(routine, "Error while reading cards", 1)
+            !
             input_line = env_uppercase(input_line) ! force uppercase
             READ (input_line, *) card ! store card title only in 'card'
             !
@@ -240,20 +247,8 @@ CONTAINS
             ELSE IF (io%lnode) THEN
                 CALL io%warning("card "//TRIM(input_line)//" ignored", 1001)
             END IF
-        END IF
-        !
-        CALL env_read_line(local_unit, input_line, end_of_file=tend)
-        !
-        IF (.NOT. tend) THEN
-            input_line = env_uppercase(input_line)! force uppercase 
-            READ (input_line, *) card ! store card title only in 'card'
-            IF (TRIM(card) == 'DIELECTRIC_REGIONS') THEN
-                CALL card_dielectric_regions(local_unit, input_line)
-            ELSE IF (io%lnode) THEN
-                CALL io%warning("card "//TRIM(input_line)//" ignored", 1001)
-            END IF
             !
-        END IF
+        END DO
         !
         !--------------------------------------------------------------------------------
         ! Final check

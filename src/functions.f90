@@ -168,8 +168,21 @@ CONTAINS
         !
         DO i = 1, this%number
             !
-            CALL this%array(i)%init(f_type, f_axis(i), f_dim(i), f_width(i), &
-                                    f_spread(i), f_volume(i), f_pos(:, i))
+            !----------------------------------------------------------------------------
+            ! An absent optional argument can only be passed on whole: a section of it
+            ! must not be referenced
+            !
+            IF (PRESENT(f_pos)) THEN
+                !
+                CALL this%array(i)%init(f_type, f_axis(i), f_dim(i), f_width(i), &
+                                        f_spread(i), f_volume(i), f_pos(:, i))
+                !
+            ELSE
+                !
+                CALL this%array(i)%init(f_type, f_axis(i), f_dim(i), f_width(i), &
+                                        f_spread(i), f_volume(i))
+                !
+            END IF
             !
         END DO
         !

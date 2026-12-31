@@ -1655,32 +1655,61 @@ CONTAINS
         WRITE (actual_unit, '(5X,"Environ routines")')
         !
         !--------------------------------------------------------------------------------
-        ! Dielectric subroutines
+        ! Entry points called by the host program
+        !
+        CALL env_print_clock('env_upd_ions')
+        !
+        CALL env_print_clock('env_upd_elec')
+        !
+        CALL env_print_clock('env_calc_v')
+        !
+        CALL env_print_clock('env_calc_e')
+        !
+        CALL env_print_clock('env_calc_f')
+        !
+        !--------------------------------------------------------------------------------
+        ! Electrostatic subroutines
+        !
+        ! The clocks are started with the name of the routine, which the clock
+        ! handler cuts to 12 characters. Routines whose names start with the same 12
+        ! characters therefore share a clock (generalized_charges/_density,
+        ! update_environ_dielectric/_electrolyte, calc_1da_grad_vgcs/_vms/_vms_gcs,
+        ! calc_1da_vms/_vms_gcs).
         !
         IF (this%lelectrostatic) THEN
             !
-            CALL env_print_clock('calc_eelect')
+            CALL env_print_clock('calc_velectrostatic')
             !
-            CALL env_print_clock('calc_velect')
+            CALL env_print_clock('calc_eelectrostatic')
             !
-            CALL env_print_clock('calc_vgcs')
+            CALL env_print_clock('calc_felectrostatic')
             !
-            CALL env_print_clock('dielectric')
+            CALL env_print_clock('update_environ_dielectric')
             !
-            CALL env_print_clock('electrolyte')
+            CALL env_print_clock('generalized_density')
             !
-            CALL env_print_clock('calc_felect')
+            CALL env_print_clock('linearized_pb_charges')
+            !
+            CALL env_print_clock('pb_nested_charges')
+            !
+            CALL env_print_clock('pb_nested_density')
+            !
+            CALL env_print_clock('calc_1da_vperiodic')
+            !
+            CALL env_print_clock('calc_1da_fperiodic')
+            !
+            CALL env_print_clock('calc_1da_vgcs')
+            !
+            CALL env_print_clock('calc_1da_grad_vgcs')
+            !
+            CALL env_print_clock('calc_1da_vms')
             !
         END IF
         !
         !--------------------------------------------------------------------------------
+        ! FFTs on the Environ grids
         !
-        IF (this%lsemiconductor) CALL env_print_clock('calc_vms')
-        !
-        !--------------------------------------------------------------------------------
-        ! TDDFT
-        !
-        IF (this%ltddfpt) CALL env_print_clock('calc_vsolvent_tddfpt')
+        CALL env_print_clock('fft')
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE print_environ_clocks
