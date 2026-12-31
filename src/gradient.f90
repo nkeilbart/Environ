@@ -62,6 +62,8 @@ MODULE class_gradient
         ! each quantity in real-space is associated with its definition domain
         !
         REAL(DP), ALLOCATABLE :: of_r(:, :)
+        LOGICAL :: host_stale = .FALSE.
+        ! the device holds newer values than of_r (see device_mark_stale)
         ! the quantity in real-space, local to each processor
         !
         TYPE(environ_density) :: modulus
@@ -79,6 +81,9 @@ MODULE class_gradient
         PROCEDURE :: scalar_product_density => scalar_product_environ_gradient_density
         !
         PROCEDURE :: printout => print_environ_gradient
+        !
+        PROCEDURE :: device_mark_stale => device_mark_stale_environ_gradient
+        PROCEDURE :: device_sync_host => device_sync_host_environ_gradient
         !
         !--------------------------------------------------------------------------------
     END TYPE environ_gradient
@@ -124,13 +129,14 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE init_environ_gradient(this, cell, label)
+    SUBROUTINE init_environ_gradient(this, cell, label, zero)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         TYPE(environ_cell), TARGET, INTENT(IN) :: cell
         CHARACTER(LEN=*), OPTIONAL, INTENT(IN) :: label
+        LOGICAL, OPTIONAL, INTENT(IN) :: zero
         !
         CLASS(environ_gradient), INTENT(INOUT) :: this
         !
@@ -147,12 +153,17 @@ CONTAINS
             modulus_label = TRIM(ADJUSTL(label))//'_modulus'
         END IF
         !
-        CALL this%modulus%init(cell, modulus_label)
+        CALL this%modulus%init(cell, modulus_label, zero)
         !
         this%cell => cell
         !
         ALLOCATE (this%of_r(3, this%cell%nnr))
-        this%of_r = 0.D0
+        !
+        IF (PRESENT(zero)) THEN ! see init_environ_density
+            IF (zero) this%of_r = 0.D0
+        ELSE
+            this%of_r = 0.D0
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE init_environ_gradient
@@ -179,6 +190,53 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE update_gradient_modulus
+    !------------------------------------------------------------------------------------
+    !>
+    !! Records that the gradient and its modulus were written on the device, where
+    !! they stay, and that their host values are out of date (see the same method of
+    !! environ_density)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_mark_stale_environ_gradient(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_gradient), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        this%host_stale = .TRUE.
+        !
+        CALL this%modulus%device_mark_stale()
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_mark_stale_environ_gradient
+    !------------------------------------------------------------------------------------
+    !>
+    !! Copies the device values of the gradient and of its modulus to the host if they
+    !! are newer; they stay on the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_sync_host_environ_gradient(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_gradient), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL this%modulus%device_sync_host()
+        !
+        IF (.NOT. this%host_stale) RETURN
+        !
+        CALL device_update_host_array(SIZE(this%of_r), this%of_r)
+        !
+        this%host_stale = .FALSE.
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_sync_host_environ_gradient
     !------------------------------------------------------------------------------------
     !>
     !!

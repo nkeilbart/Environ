@@ -50,6 +50,7 @@ MODULE class_cell
     PRIVATE
     !
     PUBLIC :: cell_grid_distance, cell_box_index, cell_box_owned, cell_box_contains
+    PUBLIC :: cell_device_keep, cell_device_refresh, cell_device_release
     !
     !------------------------------------------------------------------------------------
     !>
@@ -288,6 +289,15 @@ CONTAINS
         !
         CALL env_ggen(this%dfft, this%dfft%comm, this%at, this%bg, this%gcutm, &
                       ngm_g, this%dfft%ngm, this%g, this%gg, this%gstart, .TRUE.)
+        !
+        !--------------------------------------------------------------------------------
+        ! The G-vectors do not change after this point: keep a copy on the device for
+        ! the kernels of the FFT core, which would otherwise copy them at every call
+        ! (nothing is done without OpenACC)
+        !
+        CALL cell_device_keep(SIZE(this%g), this%g)
+        !
+        CALL cell_device_keep(SIZE(this%gg), this%gg)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE init_environ_cell
@@ -1716,12 +1726,82 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         !
-        IF (ALLOCATED(this%gg)) DEALLOCATE (this%gg)
+        IF (ALLOCATED(this%gg)) THEN
+            !
+            CALL cell_device_release(SIZE(this%gg), this%gg)
+            !
+            DEALLOCATE (this%gg)
+        END IF
         !
-        IF (ALLOCATED(this%g)) DEALLOCATE (this%g)
+        IF (ALLOCATED(this%g)) THEN
+            !
+            CALL cell_device_release(SIZE(this%g), this%g)
+            !
+            DEALLOCATE (this%g)
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE env_deallocate_gvect
+    !------------------------------------------------------------------------------------
+    !>
+    !! Keeps on the device a copy of an array that does not change, or changes
+    !! rarely, so that the OpenACC kernels that read it find it there instead of
+    !! copying it at every call: cell_device_keep places it, cell_device_refresh
+    !! copies its current values again after it has changed on the host, and
+    !! cell_device_release removes it, before it is deallocated. Plain arrays of any
+    !! shape are passed with their total size. Without OpenACC they do nothing.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_device_keep(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc enter data copyin(a)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_device_keep
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_device_refresh(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc update device(a) if_present
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_device_refresh
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE cell_device_release(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc exit data delete(a)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE cell_device_release
     !------------------------------------------------------------------------------------
     !>
     !! Sort an array ra(1:n) into ascending order using heapsort algorithm,

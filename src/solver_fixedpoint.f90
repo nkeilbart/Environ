@@ -178,6 +178,9 @@ CONTAINS
         !
         v%of_r = 0.D0
         !
+        CALL charges%dielectric%epsilon%device_sync_host()
+        ! the solver reads the permittivity on the host
+        !
         IF (this%auxiliary == 'full') THEN
             !
             CALL this%generalized_fixedpoint(charges%density, charges%dielectric, v, &
@@ -220,6 +223,9 @@ CONTAINS
         CALL env_start_clock(routine)
         !
         v%of_r = 0.D0
+        !
+        CALL dielectric%epsilon%device_sync_host()
+        ! the solver reads the permittivity on the host
         !
         IF (this%auxiliary == 'full') THEN
             !

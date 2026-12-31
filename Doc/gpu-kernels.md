@@ -75,6 +75,17 @@ Reading of the table:
   forms of the same expression. Building with `-ffp-contract=off` is the way to
   separate that from a real change when comparing two versions on the CPU.
 
+### Electrostatic force on the smeared ions
+
+`force_fft` sums over the G-vectors of each ion in the kernel `calc_force_fft`. On the
+host the terms are added in the original order and the result is identical to the
+original loop. On the device the sum is a reduction, so the order differs: over the 55
+calls of the test suite the largest difference is 4.4e-14 of the largest force
+component. To get the original order on the device as well, remove the
+`!$acc parallel loop` directive in front of the loop over the G-vectors in
+`calc_force_fft` (`src/core_fft.f90`); the loop then runs on the host and needs
+`!$acc update host(auxg)` in front of it.
+
 ### What was compared with what
 
 Two kinds of check were made during the work, and they should not be confused:
@@ -207,15 +218,106 @@ about the model, not about this port.
 The array `x` is now set to zero when it is allocated. Its elements for the points
 that are not physical, or not owned by the process, were never assigned before.
 
-## Kernels that stay on the host
+## Fields kept on the device
+
+The G-vectors, their squared moduli and the correction to the Coulomb kernel are
+placed on the device when they are generated and stay there
+(`cell_device_keep`/`refresh`/`release` in `src/cell.f90`). Before that the Poisson
+kernel copied two of them at every call, which was 53 to 78 percent of everything
+Environ uploaded.
+
+The fields of the electronic (SCCS) boundary, and the fields of a dielectric built on
+such a boundary, also stay on the device from one SCF step to the next:
+
+- `boundary_of_density` builds the boundary on the device and no longer copies it
+  back. It sets `fields_on_device` and marks each field as out of date on the host
+  (`device_mark_stale`, the flag `host_stale` of `environ_density` and
+  `environ_gradient`).
+- `dielectric_of_boundary` then runs its kernels on the device from those fields and
+  keeps its own results there in the same way; `dielectric_of_potential` computes the
+  gradient of the potential on the device and only brings back the polarization
+  charge and the boundary term.
+- Host code that reads one of these fields first calls `device_sync_host` on it, which
+  copies it from the device only if it is out of date; `boundary%sync_host` and
+  `dielectric%sync_host` do it for all the fields of the object. Only what is read on
+  the host is copied, once per update.
+
+**Rule for new code:** anything that reads `of_r` of a field of the boundary
+(`scaled`, `dscaled`, `d2scaled`, `gradient`, `laplacian`, `dsurface`) or of the
+dielectric (`epsilon`, `depsilon`, `gradlog`, `gradient`, `factsqrt`) on the host must
+sync it first. Nothing fails if it does not: it reads the values of an earlier step.
+To find such a place, add to `device_mark_stale` of both types, under
+`#if defined(_OPENACC)`, a statement that sets `of_r` to NaN
+(`ieee_value(1.D0, ieee_quiet_nan)`), build the GPU binary and run the test suites: a
+missed sync then gives NaN instead of plausible numbers. This was done for this change
+and no output contained a NaN.
+
+Boundaries that are built on the host side (soft spheres, system, solvent-aware) keep
+their fields current on the host and their flags unset. Their dielectric is built on
+the host and then copied to the device, where the solvers and `of_potential` use it;
+its host copies stay current. When whole fields are printed (`verbose >= 3`) the
+electronic boundary is handled in this way too.
+
+The sqrt-preconditioned solvers (`generalized_sqrt`, `linearized_pb_sqrt`) do all
+their set-up on the device and read no field of the dielectric on the host. The other
+solvers sync what they read at their entry points.
+
+Only fields that are read on the device stay there. The second derivative of the
+switching function and the modulus of `gradlog` are deleted once used, and the
+electronic boundary of an electrolyte, which is read on the host, keeps nothing
+(`keep_fields` is set for the solvent only): `scaled` and `dscaled` are copied back.
+On the 32-water grid (108x108x160) about 18 arrays of the size of the grid remain,
+roughly 270 MB.
+
+Building the dielectric on the device changes its fields at rounding level (2e-15
+relative, see below), because `EXP` and `LOG` are those of the device. Total energies
+of the test suites move by 1e-7 Ry or less, except three runs with a slab or external
+charges that move by 1.4e-7, 1.0e-6 and 2.8e-6 Ry.
+
+### The potential and the charges between the solver and `of_potential`
+
+With a dielectric, `calc_venviron` sets `velectrostatic%device_keep` and places the
+charge density on the device before the solve. The sqrt-preconditioned solvers then
+leave the potential on the device (`device_leave`: the values are copied to the host,
+the copy on the device stays, flag `device_kept`), and `of_potential` finds both
+there. `calc_venviron` removes them again right after `of_potential`
+(`device_release`), so nothing outlives the step.
+
+Here host and device hold the same values, unlike the fields above: the copy on the
+device is only valid while the host array is not written. Code that changes the
+potential on the host after a solver returned it must call `device_release` first, as
+`calc_velectrostatic` does for the nested solvers. To switch this off, remove the
+assignment to `device_keep` in `calc_venviron` (`src/calculator.f90`).
+
+### The potential of the cavity
+
+For an electronic (SCCS) solvent boundary that keeps its fields on the device,
+`calc_venviron` puts the potential of the cavity together there
+(`cavity_potential_kernel` in `src/calculator.f90`): surface term, volume term and
+dielectric term are added and multiplied by the derivative of the boundary in one
+loop, and only the result is copied to the host. The contribution of the dielectric
+from `of_potential` stays on the device for it and is never copied to the host; the
+derivative of the surface and the derivative of the boundary are no longer synced to
+the host at every step.
+
+The kernel is used when there is no confinement, no solvent-aware correction and no
+electrolyte boundary, and the dielectric term (if any) comes from `of_potential`
+with the fields of the dielectric on the device (`cavity_on_device`). In every other
+case the original statements run on the host, as before.
+
+Against the original statements, in the same run, every element of the potential of
+the cavity (32 runs of the test suites, about 250 calls per build): identical with
+gfortran and with nvfortran on the device. To switch it off, make `cavity_on_device`
+return `.FALSE.`.
+
+## Where the kernels of the dielectric run
 
 `dielectric_of_boundary` (`src/dielectric.f90`) is written as plain-array kernels
-without work arrays, but they are ordinary loops also in an OpenACC build. The fields
-of the boundary that they read and the fields of the dielectric that they write are
-kept on the host, and copying them to the device and back at every call costs more
-than the loops: for 32 water molecules (96 atoms) on a 108x108x160 grid, 19 ms per call
-offloaded against 9 ms on the host (32 ms before the kernels). They can be offloaded
-when those fields are kept on the device between calls.
+without work arrays. They run on the device when the boundary keeps its fields there,
+and as ordinary loops otherwise: when the fields live on the host, copying them to the
+device and back at every call costs more than the loops. For 32 water molecules (96 atoms) on a
+108x108x160 grid: 19 ms per call offloaded with copies, 9 ms as host loops, 32 ms
+before the kernels.
 
 The same holds for the kernels that update the derivatives of the solvent-aware
 interface (`sa_*_kernel` in `src/boundary.f90`): against the original statements, in
@@ -226,6 +328,33 @@ field (42 runs of the test suites with a dielectric, uniform and with regions, b
 kinds of boundary): within 1e-15 relative with gfortran and 2e-15 with nvfortran. The
 loops evaluate the same expressions point by point, which lets the compiler combine
 operations that were in separate array statements.
+
+## Newton step of the Poisson-Boltzmann solver
+
+`pb_newton` (`src/solver_newton.f90`) computed the electrolyte charge and the
+screening of the next step with about fifteen whole-array statements per ion type and
+three work fields, on the host, between two inner solves that run on the device.
+`newton_update_kernel` does the same operations point by point, in the same order, in
+one loop, and `newton_total_kernel` forms the charge of the linearized problem. The
+charges, the interface function of the electrolyte, the electrolyte charge and the
+copy of the previous potential stay on the device for the whole iteration; the total
+charge and the screening are copied to the host, where the inner solver reads them.
+
+What differs from the original statements:
+
+- The residual `v - vold` is not stored. Its sum of squares and the integral of the
+  electrolyte charge are accumulated in the loop instead of by `DOT_PRODUCT` and
+  `SUM`, so they can differ in the last digits. They decide when the iteration stops
+  and are printed; they do not enter the potential.
+- On the device `EXP` and the power of the Boltzmann factor are those of the device.
+
+Measured on the `pw_electrolyte` system with `electrolyte_linearized = .false.`
+(120^3 grid, with and without a maximum concentration, 12 and 27 inner solves): total
+energy, total force and the number of Newton steps of every solve are identical to
+the original statements to the printed digits with gfortran and with nvfortran on the
+device; the printed accuracy of one solve of four differs in the second digit with
+nvfortran (8.8e-9 and 9.0e-9) and in none with gfortran. To go back, restore the
+loop body of `pb_newton` from the commit before this section was added.
 
 ## Field-aware boundary: what is restructured and what is not
 

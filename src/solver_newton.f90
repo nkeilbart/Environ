@@ -33,6 +33,7 @@ MODULE class_solver_newton
     !------------------------------------------------------------------------------------
     !
     USE class_io, ONLY: io
+    USE env_mp, ONLY: env_mp_sum
     !
     USE environ_param, ONLY: DP, e2, K_BOLTZMANN_RY, fpi
     !
@@ -222,11 +223,11 @@ CONTAINS
         TYPE(environ_density), INTENT(INOUT) :: v
         TYPE(environ_dielectric), OPTIONAL, INTENT(INOUT) :: dielectric
         !
-        INTEGER :: i, j, k, l
-        REAL(DP) :: totaux, delta_qm, delta_en, kT, arg
+        INTEGER :: i, j, nnr, ntyp, ientropy
+        REAL(DP) :: totaux, delta_qm, delta_en, kT
+        REAL(DP), ALLOCATABLE :: zion(:), cbulk(:)
         !
-        TYPE(environ_density) :: residual, rhotot, numerator, denominator, &
-                                 cfactor, rhoaux, screening
+        TYPE(environ_density) :: vold, rhotot, rhoaux, screening
         !
         REAL(DP), PARAMETER :: exp_arg_limit = 40.D0
         !
@@ -263,26 +264,66 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Initialize local densities
             !
-            CALL cfactor%init(cell)
-            !
-            CALL numerator%init(cell)
-            !
-            CALL denominator%init(cell)
-            !
             CALL rhoaux%init(cell)
             !
-            CALL rhotot%init(cell)
+            CALL rhotot%init(cell, zero=.FALSE.)
             !
-            CALL residual%init(cell)
+            CALL vold%init(cell, zero=.FALSE.)
             !
             CALL screening%init(cell)
             !
             kT = K_BOLTZMANN_RY * base%temperature
             !
             v%of_r = 0.D0
-            rhoaux%of_r = 0.D0
             screening%of_r = base%k2 / e2 / fpi * gam%of_r
-            residual%of_r = 0.D0
+            !
+            !----------------------------------------------------------------------------
+            ! Charges and bulk concentrations of the ions, and the form of the entropy,
+            ! as plain data for the kernel of the Newton step
+            !
+            nnr = cell%nnr
+            ntyp = base%ntyp
+            !
+            ALLOCATE (zion(ntyp), cbulk(ntyp))
+            !
+            DO j = 1, ntyp
+                zion(j) = base%ioncctype(j)%z
+                cbulk(j) = base%ioncctype(j)%cbulk
+            END DO
+            !
+            ientropy = 0
+            !
+            IF (cionmax > 0.D0) THEN
+                !
+                SELECT CASE (base%electrolyte_entropy)
+                    !
+                CASE ('full')
+                    ientropy = 1
+                    !
+                CASE ('ions')
+                    ientropy = 2
+                    !
+                CASE DEFAULT
+                    CALL io%error(routine, "Unexpected electrolyte entropy", 1)
+                    !
+                END SELECT
+                !
+            END IF
+            !
+            !----------------------------------------------------------------------------
+            ! With OpenACC the charges, the interface function of the electrolyte and
+            ! the fields that only the kernels below use are placed on the device for
+            ! the whole iteration. The total charge and the screening are read on the
+            ! host by the inner solver and are copied there by the kernels; the
+            ! potential is where the inner solver left it.
+            !
+            CALL charges%device_enter(.TRUE.)
+            !
+            CALL gam%device_enter(.TRUE.)
+            !
+            CALL rhoaux%device_enter(.TRUE.)
+            !
+            CALL vold%device_enter(.FALSE.)
             !
             !----------------------------------------------------------------------------
             ! Write output table column headers
@@ -301,125 +342,26 @@ CONTAINS
             ! Start Newton's algorithm
             !
             DO i = 1, maxiter
-                rhotot%of_r = charges%of_r + rhoaux%of_r + screening%of_r * v%of_r
-                residual%of_r = v%of_r
+                !
+                CALL newton_total_kernel(nnr, charges%of_r, rhoaux%of_r, screening%of_r, &
+                                         v%of_r, rhotot%of_r, vold%of_r)
                 !
                 CALL inner%linearized_pb(rhotot, electrolyte, v, dielectric, screening)
-                !
-                residual%of_r = v%of_r - residual%of_r
-                rhoaux%of_r = 0.D0
-                screening%of_r = 0.D0
-                denominator%of_r = 1.D0
                 !
                 !------------------------------------------------------------------------
                 ! General solution for symmetric & asymmetric electrolyte
                 !
-                DO j = 1, base%ntyp
-                    !
-                    ASSOCIATE (zi => electrolyte%base%ioncctype(j)%z, &
-                               cbulki => electrolyte%base%ioncctype(j)%cbulk)
-                        !
-                        cfactor%of_r = 1.D0
-                        !
-                        DO k = 1, cell%ir_end
-                            arg = -zi * v%of_r(k) / kT
-                            !
-                            IF (arg > exp_arg_limit) THEN
-                                cfactor%of_r(k) = EXP(exp_arg_limit)
-                            ELSE IF (arg < -exp_arg_limit) THEN
-                                cfactor%of_r(k) = EXP(-exp_arg_limit)
-                            ELSE
-                                cfactor%of_r(k) = EXP(arg)
-                            END IF
-                            !
-                        END DO
-                        !
-                        rhoaux%of_r = rhoaux%of_r + zi * cbulki * cfactor%of_r
-                        numerator%of_r = 1.D0
-                        !
-                        IF (cionmax > 0.D0) THEN
-                            !
-                            SELECT CASE (base%electrolyte_entropy)
-                                !
-                            CASE ('full')
-                                !
-                                denominator%of_r = &
-                                    denominator%of_r - &
-                                    cbulki / cionmax * (1.D0 - cfactor%of_r)
-                                !
-                                DO l = 1, base%ntyp
-                                    !
-                                    ASSOCIATE (zj => electrolyte%base%ioncctype(l)%z, &
-                                               cbulkj => electrolyte%base%ioncctype(l)%cbulk)
-                                        !
-                                        IF (l == j) THEN
-                                            !
-                                            numerator%of_r = numerator%of_r - &
-                                                             cbulkj / cionmax
-                                            !
-                                        ELSE
-                                            !
-                                            numerator%of_r = &
-                                                numerator%of_r - cbulkj / cionmax * &
-                                                (1.D0 - (1.D0 - zj / zi) * &
-                                                 cfactor%of_r**(zj / zi))
-                                            !
-                                        END IF
-                                        !
-                                    END ASSOCIATE
-                                    !
-                                END DO
-                                !
-                            CASE ('ions')
-                                !
-                                denominator%of_r = &
-                                    denominator%of_r - cbulki / cionmax * &
-                                    (1.D0 - gam%of_r * cfactor%of_r)
-                                !
-                                DO l = 1, base%ntyp
-                                    !
-                                    ASSOCIATE (zj => electrolyte%base%ioncctype(l)%z, &
-                                               cbulkj => electrolyte%base%ioncctype(l)%cbulk)
-                                        !
-                                        IF (l == j) THEN
-                                            !
-                                            numerator%of_r = numerator%of_r - &
-                                                             cbulkj / cionmax
-                                            !
-                                        ELSE
-                                            !
-                                            numerator%of_r = &
-                                                numerator%of_r - cbulkj / cionmax * &
-                                                (1.D0 - (1.D0 - zj / zi) * gam%of_r * &
-                                                 cfactor%of_r**(zj / zi))
-                                            !
-                                        END IF
-                                        !
-                                    END ASSOCIATE
-                                    !
-                                END DO
-                                !
-                            CASE DEFAULT
-                                CALL io%error(routine, "Unexpected electrolyte entropy", 1)
-                                !
-                            END SELECT
-                            !
-                        END IF
-                        !
-                        screening%of_r = &
-                            screening%of_r + &
-                            cbulki * zi**2 / kT * cfactor%of_r * numerator%of_r
-                        !
-                    END ASSOCIATE
-                    !
-                END DO
+                CALL newton_update_kernel(nnr, cell%ir_end, ntyp, zion, cbulk, cionmax, &
+                                          ientropy, kT, exp_arg_limit, gam%of_r, v%of_r, &
+                                          vold%of_r, rhoaux%of_r, screening%of_r, &
+                                          delta_en, totaux)
                 !
-                rhoaux%of_r = gam%of_r * rhoaux%of_r / denominator%of_r
-                screening%of_r = screening%of_r * gam%of_r / denominator%of_r**2
+                CALL env_mp_sum(delta_en, cell%dfft%comm)
                 !
-                delta_en = residual%euclidean_norm()
-                delta_qm = residual%quadratic_mean()
-                totaux = rhoaux%integrate()
+                CALL env_mp_sum(totaux, cell%dfft%comm)
+                !
+                delta_qm = SQRT(delta_en / cell%nnt)
+                totaux = totaux * cell%domega
                 !
                 !------------------------------------------------------------------------
                 ! Print iteration results
@@ -454,19 +396,23 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Clean up local densities
             !
-            CALL cfactor%destroy()
+            CALL charges%device_delete()
             !
-            CALL numerator%destroy()
+            CALL gam%device_delete()
             !
-            CALL denominator%destroy()
+            CALL rhoaux%device_delete()
+            !
+            CALL vold%device_delete()
             !
             CALL rhoaux%destroy()
             !
             CALL rhotot%destroy()
             !
-            CALL residual%destroy()
+            CALL vold%destroy()
             !
             CALL screening%destroy()
+            !
+            DEALLOCATE (zion, cbulk)
             !
         END ASSOCIATE
         !
@@ -491,6 +437,170 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE pb_newton
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                            KERNELS OF THE NEWTON ITERATION
+    !
+    ! Plain-array kernels, offloaded with OpenACC. The arrays are expected to be on
+    ! the device already (see pb_newton); if they are not, each kernel copies what it
+    ! needs. Without OpenACC they are ordinary loops.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Charge of the linearized problem of one Newton step, and a copy of the
+    !! potential the step starts from:
+    !!
+    !!     rhotot = charges + rhoaux + screening * v
+    !!     vold = v
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE newton_total_kernel(n, charges, rhoaux, screening, v, rhotot, vold)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: charges(n), rhoaux(n), screening(n), v(n)
+        !
+        REAL(DP), INTENT(OUT) :: rhotot(n), vold(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(charges, rhoaux, screening, v) copyout(rhotot, vold)
+        DO i = 1, n
+            rhotot(i) = charges(i) + rhoaux(i) + screening(i) * v(i)
+            vold(i) = v(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE newton_total_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Electrolyte charge and screening of the next Newton step from the potential v,
+    !! for symmetric and asymmetric electrolytes, in one pass over the grid. The
+    !! operations on each point are those of the whole-array statements this replaces,
+    !! in the same order:
+    !!
+    !!     cfactor_j = exp(-z_j * v / kT), limited to exp(+-arglimit), on the first n
+    !!                 points (the points owned by this process), 1 on the others
+    !!     rhoaux = gam * sum_j z_j * cbulk_j * cfactor_j / denominator
+    !!     screening = gam * sum_j cbulk_j * z_j**2 / kT * cfactor_j * numerator_j &
+    !!                 / denominator**2
+    !!
+    !! with denominator and numerator_j different from 1 only for a maximum
+    !! concentration (ientropy = 1: entropy 'full', 2: 'ions', 0: no maximum).
+    !!
+    !! delta is the sum of the squares of v - vold and total the sum of rhoaux, both
+    !! over the first n points.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE newton_update_kernel(nnr, n, ntyp, z, cbulk, cionmax, ientropy, kT, &
+                                    arglimit, gam, v, vold, rhoaux, screening, delta, &
+                                    total)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, n, ntyp, ientropy
+        REAL(DP), INTENT(IN) :: z(ntyp), cbulk(ntyp), cionmax, kT, arglimit
+        REAL(DP), INTENT(IN) :: gam(nnr), v(nnr), vold(nnr)
+        !
+        REAL(DP), INTENT(OUT) :: rhoaux(nnr), screening(nnr)
+        REAL(DP), INTENT(OUT) :: delta, total
+        !
+        INTEGER :: i, j, l
+        REAL(DP) :: aux, scr, den, num, cf, arg, res
+        !
+        !--------------------------------------------------------------------------------
+        !
+        delta = 0.D0
+        total = 0.D0
+        !
+        !$acc parallel loop copyin(z, cbulk, gam, v, vold) copyout(rhoaux, screening) &
+        !$acc & private(aux, scr, den, num, cf, arg, res, j, l) &
+        !$acc & reduction(+:delta, total)
+        DO i = 1, nnr
+            aux = 0.D0
+            scr = 0.D0
+            den = 1.D0
+            !
+            !$acc loop seq
+            DO j = 1, ntyp
+                cf = 1.D0
+                !
+                IF (i <= n) THEN
+                    arg = -z(j) * v(i) / kT
+                    !
+                    IF (arg > arglimit) THEN
+                        cf = EXP(arglimit)
+                    ELSE IF (arg < -arglimit) THEN
+                        cf = EXP(-arglimit)
+                    ELSE
+                        cf = EXP(arg)
+                    END IF
+                    !
+                END IF
+                !
+                aux = aux + z(j) * cbulk(j) * cf
+                num = 1.D0
+                !
+                IF (ientropy == 1) THEN
+                    den = den - cbulk(j) / cionmax * (1.D0 - cf)
+                    !
+                    !$acc loop seq
+                    DO l = 1, ntyp
+                        !
+                        IF (l == j) THEN
+                            num = num - cbulk(l) / cionmax
+                        ELSE
+                            !
+                            num = num - cbulk(l) / cionmax * &
+                                  (1.D0 - (1.D0 - z(l) / z(j)) * cf**(z(l) / z(j)))
+                            !
+                        END IF
+                        !
+                    END DO
+                    !
+                ELSE IF (ientropy == 2) THEN
+                    den = den - cbulk(j) / cionmax * (1.D0 - gam(i) * cf)
+                    !
+                    !$acc loop seq
+                    DO l = 1, ntyp
+                        !
+                        IF (l == j) THEN
+                            num = num - cbulk(l) / cionmax
+                        ELSE
+                            !
+                            num = num - cbulk(l) / cionmax * &
+                                  (1.D0 - (1.D0 - z(l) / z(j)) * gam(i) * &
+                                   cf**(z(l) / z(j)))
+                            !
+                        END IF
+                        !
+                    END DO
+                    !
+                END IF
+                !
+                scr = scr + cbulk(j) * z(j)**2 / kT * cf * num
+            END DO
+            !
+            rhoaux(i) = gam(i) * aux / den
+            screening(i) = scr * gam(i) / den**2
+            !
+            IF (i <= n) THEN
+                res = v(i) - vold(i)
+                delta = delta + res * res
+                total = total + rhoaux(i)
+            END IF
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE newton_update_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------
