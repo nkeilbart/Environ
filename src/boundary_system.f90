@@ -80,6 +80,7 @@ MODULE class_boundary_system
         PROCEDURE :: build => boundary_of_system
         !
         PROCEDURE :: dboundary_dions => calc_dboundary_dions
+        PROCEDURE :: force_of_dboundary_dions => calc_force_of_dboundary_dions
         !
         PROCEDURE :: printout => print_environ_boundary
         !
@@ -252,6 +253,7 @@ CONTAINS
         CLASS(environ_boundary_system), TARGET, INTENT(INOUT) :: this
         !
         TYPE(environ_hessian), POINTER :: hessloc
+        LOGICAL :: lsurface
         !
         CHARACTER(LEN=80) :: routine = 'boundary_of_system'
         !
@@ -276,7 +278,15 @@ CONTAINS
             !----------------------------------------------------------------------------
             ! Generate boundary derivatives, if needed
             !
-            IF (nh) THEN
+            ! With FFT derivatives, when the hessian is only needed for the surface
+            ! derivative (the boundary is not solvent aware), the core computes the
+            ! latter without a hessian on the host (lsurface), as for the electronic
+            ! boundary.
+            !
+            lsurface = nh .AND. .NOT. this%solvent_aware .AND. &
+                       this%derivatives_method == 'fft'
+            !
+            IF (nh .AND. .NOT. lsurface) THEN
                 !
                 IF (this%solvent_aware) THEN
                     hessloc => this%hessian
@@ -292,7 +302,18 @@ CONTAINS
             SELECT CASE (this%derivatives_method)
                 !
             CASE ('fft')
-                CALL this%compute_boundary_derivatives_fft(scal, hessloc)
+                !
+                IF (lsurface) THEN
+                    !
+                    IF (nl) THEN
+                        CALL derivatives%dsurface(scal, grad, dsurf, lapl)
+                    ELSE
+                        CALL derivatives%dsurface(scal, grad, dsurf)
+                    END IF
+                    !
+                ELSE
+                    CALL this%compute_boundary_derivatives_fft(scal, hessloc)
+                END IF
                 !
             CASE ('chain')
                 !
@@ -315,7 +336,7 @@ CONTAINS
                 !
             END SELECT
             !
-            IF (nh) THEN
+            IF (nh .AND. .NOT. lsurface) THEN
                 !
                 IF (.NOT. this%solvent_aware) THEN
                     !
@@ -376,6 +397,55 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dboundary_dions
+    !------------------------------------------------------------------------------------
+    !>
+    !! Contribution to the force on ion index of an energy term with functional
+    !! derivative de_dboundary with respect to the boundary (see the general
+    !! procedure in class_boundary).
+    !!
+    !! The derivative of this boundary with respect to the position of an ion is
+    !! zero (calc_dboundary_dions): the force is returned as zero without setting a
+    !! field to zero and integrating it for every ion. With the field-aware
+    !! correction the general procedure is used.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_force_of_dboundary_dions(this, index, de_dboundary, partial, force)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_boundary_system), INTENT(INOUT) :: this
+        INTEGER, INTENT(IN) :: index
+        TYPE(environ_density), INTENT(IN) :: de_dboundary
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: partial
+        REAL(DP), INTENT(OUT) :: force(3)
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_force_of_dboundary_dions'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (this%field_aware) THEN
+            !
+            CALL this%dboundary_dions(index, partial)
+            !
+            CALL this%fa_dboundary_dions(index, partial)
+            !
+            force = partial%scalar_product_density(de_dboundary)
+            !
+            RETURN
+            !
+        END IF
+        !
+        IF (index > this%system%ions%number) &
+            CALL io%error(routine, "Index greater than number of ions", 1)
+        !
+        IF (index <= 0) CALL io%error(routine, "Index of ion is zero or lower", 1)
+        !
+        force = 0.D0
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_force_of_dboundary_dions
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !

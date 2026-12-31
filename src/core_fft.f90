@@ -901,7 +901,7 @@ CONTAINS
         INTEGER :: i, j, k, n, nnr, ngm
         REAL(DP) :: g1, g2, g3, gmod, d
         COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
-        REAL(DP), ALLOCATABLE :: hess(:, :)
+        REAL(DP), ALLOCATABLE :: hd(:, :), ho(:, :)
         !
         !--------------------------------------------------------------------------------
         !
@@ -909,9 +909,14 @@ CONTAINS
         ngm = dfft%ngm
         !
         ALLOCATE (aux(nnr), gaux(nnr))
-        ALLOCATE (hess(6, nnr)) ! (1,1), (2,1), (2,2), (3,1), (3,2), (3,3)
+        ALLOCATE (hd(3, nnr)) ! (1,1), (2,2), (3,3)
+        ALLOCATE (ho(3, nnr)) ! (2,1), (3,1), (3,2)
         !
-        !$acc data copyin(a, g) copyout(ga) copy(dsurf) create(aux, gaux, hess)
+        ! (two arrays of the size of a gradient and not one of six components: freeing
+        ! a block larger than any other raises the size up to which the C library
+        ! keeps freed memory on its heap, and the peak memory of the process with it)
+        !
+        !$acc data copyin(a, g) copyout(ga) copy(dsurf) create(aux, gaux, hd, ho)
         !
         !$acc parallel loop
         DO n = 1, nnr
@@ -926,8 +931,6 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
         ! Gradient and second derivatives, as in calc_hessian_fft
-        !
-        k = 0
         !
         DO i = 1, 3
             !
@@ -944,7 +947,6 @@ CONTAINS
             END DO
             !
             DO j = 1, i
-                k = k + 1
                 !
                 !$acc parallel loop
                 DO n = 1, nnr
@@ -972,11 +974,24 @@ CONTAINS
                 CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space
                 !$acc end host_data
                 !
-                !$acc parallel loop
-                DO n = 1, nnr
-                    hess(k, n) = tpi2 * REAL(gaux(n), kind=DP)
-                    ! add the factor (2\pi)**2 missing in the definition of G
-                END DO
+                ! add the factor (2\pi)**2 missing in the definition of G
+                !
+                IF (i == j) THEN
+                    !
+                    !$acc parallel loop
+                    DO n = 1, nnr
+                        hd(i, n) = tpi2 * REAL(gaux(n), kind=DP)
+                    END DO
+                    !
+                ELSE
+                    k = i + j - 2
+                    !
+                    !$acc parallel loop
+                    DO n = 1, nnr
+                        ho(k, n) = tpi2 * REAL(gaux(n), kind=DP)
+                    END DO
+                    !
+                END IF
                 !
             END DO
             !
@@ -989,7 +1004,7 @@ CONTAINS
             !
             !$acc parallel loop copyout(lapla)
             DO n = 1, nnr
-                lapla(n) = hess(1, n) + hess(3, n) + hess(6, n)
+                lapla(n) = hd(1, n) + hd(2, n) + hd(3, n)
             END DO
             !
         END IF
@@ -1008,12 +1023,12 @@ CONTAINS
                 dsurf(n) = 0.D0
             ELSE
                 d = 0.D0
-                d = d + g1 * g2 * hess(2, n) - g1 * g1 * hess(3, n)
-                d = d + g1 * g3 * hess(4, n) - g1 * g1 * hess(6, n)
-                d = d + g2 * g1 * hess(2, n) - g2 * g2 * hess(1, n)
-                d = d + g2 * g3 * hess(5, n) - g2 * g2 * hess(6, n)
-                d = d + g3 * g1 * hess(4, n) - g3 * g3 * hess(1, n)
-                d = d + g3 * g2 * hess(5, n) - g3 * g3 * hess(3, n)
+                d = d + g1 * g2 * ho(1, n) - g1 * g1 * hd(2, n)
+                d = d + g1 * g3 * ho(2, n) - g1 * g1 * hd(3, n)
+                d = d + g2 * g1 * ho(1, n) - g2 * g2 * hd(1, n)
+                d = d + g2 * g3 * ho(3, n) - g2 * g2 * hd(3, n)
+                d = d + g3 * g1 * ho(2, n) - g3 * g3 * hd(1, n)
+                d = d + g3 * g2 * ho(3, n) - g3 * g3 * hd(2, n)
                 dsurf(n) = d / gmod / SQRT(gmod)
             END IF
             !
@@ -1021,7 +1036,7 @@ CONTAINS
         !
         !$acc end data
         !
-        DEALLOCATE (aux, gaux, hess)
+        DEALLOCATE (aux, gaux, hd, ho)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_dsurface_fft

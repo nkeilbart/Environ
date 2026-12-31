@@ -2037,8 +2037,9 @@ CONTAINS
     !! Calculates the product of the functions and, if the corresponding arguments
     !! are present, its gradient, its laplacian and its surface derivative (without
     !! prefactor; this needs the hessian of the product, which is only held in a
-    !! work array, on the device with OpenACC). The laplacian is the trace of that
-    !! hessian when the surface derivative is requested, as in the ionic boundary.
+    !! work array, on the device with OpenACC, unless the caller asks for it with
+    !! hess). The laplacian is the trace of that hessian when the surface derivative
+    !! is requested, as in the ionic boundary.
     !!
     !! The terms are added in the order of the functions, with the same expressions
     !! as calc_gradient_of_boundary_lowmem, calc_laplacian_of_boundary_lowmem and
@@ -2047,7 +2048,7 @@ CONTAINS
     !! the product by one and add zeros.
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE erfc_product_boundary(funcs, cell, tol, scal, grad, lapl, dsurf)
+    SUBROUTINE erfc_product_boundary(funcs, cell, tol, scal, grad, lapl, dsurf, hess)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -2060,6 +2061,8 @@ CONTAINS
         REAL(DP), OPTIONAL, INTENT(INOUT) :: grad(3, cell%nnr)
         REAL(DP), OPTIONAL, INTENT(INOUT) :: lapl(cell%nnr)
         REAL(DP), OPTIONAL, INTENT(INOUT) :: dsurf(cell%nnr)
+        REAL(DP), OPTIONAL, INTENT(INOUT) :: hess(3, 3, cell%nnr)
+        ! the hessian of the product, only with dsurf
         !
         INTEGER :: k, n, nnr, ngrid(8)
         LOGICAL :: ng, nl, nh
@@ -2068,7 +2071,7 @@ CONTAINS
         INTEGER, ALLOCATABLE :: lo(:, :), cnt(:, :)
         REAL(DP), ALLOCATABLE :: pos(:, :), width(:), spread(:), cutoff(:)
         REAL(DP), ALLOCATABLE :: dscale(:), gscale(:)
-        REAL(DP), ALLOCATABLE :: hess(:, :, :)
+        REAL(DP), ALLOCATABLE :: work(:, :, :)
         !
         CHARACTER(LEN=80) :: routine = 'erfc_product_boundary'
         !
@@ -2083,6 +2086,9 @@ CONTAINS
         !
         IF ((nl .OR. nh) .AND. .NOT. ng) &
             CALL io%error(routine, "Second derivatives need the gradient", 1)
+        !
+        IF (PRESENT(hess) .AND. .NOT. nh) &
+            CALL io%error(routine, "The hessian is only returned with dsurf", 1)
         !
         n = SIZE(funcs)
         nnr = cell%nnr
@@ -2174,35 +2180,17 @@ CONTAINS
         ! Hessian of the product, and from it the surface derivative and the laplacian
         !
         IF (nh) THEN
-            ALLOCATE (hess(3, 3, nnr))
             !
-            !$acc enter data create(hess)
-            !
-            CALL erfc_product_fill(9 * nnr, 0.D0, hess)
-            !
-            DO k = 1, n
-                !
-                CALL erfc_product_hessian(nnr, cell%ir_end, ngrid, lo(:, k), cnt(:, k), &
-                                          step, cell%at, cell%bg, cell%origin, &
-                                          cell%corners, pos(:, k), width(k), spread(k), &
-                                          cutoff(k), 1.D0, dscale(k), gscale(k), tol, &
-                                          scal, grad, hess)
-                !
-            END DO
-            !
-            IF (nl) THEN
-                !
-                CALL erfc_product_surface(nnr, cell%ir_end, grad, hess, dsurf, lapl)
-                !
+            IF (PRESENT(hess)) THEN
+                CALL product_second_derivatives(hess, .TRUE.)
             ELSE
+                ALLOCATE (work(3, 3, nnr))
                 !
-                CALL erfc_product_surface(nnr, cell%ir_end, grad, hess, dsurf)
+                CALL product_second_derivatives(work, .FALSE.)
                 !
+                DEALLOCATE (work)
             END IF
             !
-            !$acc exit data delete(hess)
-            !
-            DEALLOCATE (hess)
         END IF
         !
         IF (ng) THEN
@@ -2213,6 +2201,58 @@ CONTAINS
         !
         DEALLOCATE (lo, cnt, pos, width, spread, cutoff, dscale, gscale)
         !
+        !--------------------------------------------------------------------------------
+    CONTAINS
+        !--------------------------------------------------------------------------------
+        !>
+        !! Hessian of the product in h, and from it the surface derivative and the
+        !! laplacian; h is copied to the host if it is to be kept
+        !!
+        !--------------------------------------------------------------------------------
+        SUBROUTINE product_second_derivatives(h, keep)
+            !----------------------------------------------------------------------------
+            !
+            IMPLICIT NONE
+            !
+            REAL(DP), INTENT(INOUT) :: h(3, 3, nnr)
+            LOGICAL, INTENT(IN) :: keep
+            !
+            INTEGER :: m
+            !
+            !----------------------------------------------------------------------------
+            !
+            !$acc enter data create(h)
+            !
+            CALL erfc_product_fill(9 * nnr, 0.D0, h)
+            !
+            DO m = 1, n
+                !
+                CALL erfc_product_hessian(nnr, cell%ir_end, ngrid, lo(:, m), cnt(:, m), &
+                                          step, cell%at, cell%bg, cell%origin, &
+                                          cell%corners, pos(:, m), width(m), spread(m), &
+                                          cutoff(m), 1.D0, dscale(m), gscale(m), tol, &
+                                          scal, grad, h)
+                !
+            END DO
+            !
+            IF (nl) THEN
+                !
+                CALL erfc_product_surface(nnr, cell%ir_end, grad, h, dsurf, lapl)
+                !
+            ELSE
+                !
+                CALL erfc_product_surface(nnr, cell%ir_end, grad, h, dsurf)
+                !
+            END IF
+            !
+            IF (keep) THEN
+                !$acc exit data copyout(h)
+            ELSE
+                !$acc exit data delete(h)
+            END IF
+            !
+            !----------------------------------------------------------------------------
+        END SUBROUTINE product_second_derivatives
         !--------------------------------------------------------------------------------
     END SUBROUTINE erfc_product_boundary
     !------------------------------------------------------------------------------------

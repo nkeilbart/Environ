@@ -121,13 +121,14 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE init_environ_hessian(this, cell, label)
+    SUBROUTINE init_environ_hessian(this, cell, label, zero)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
         !
         TYPE(environ_cell), TARGET, INTENT(IN) :: cell
         CHARACTER(LEN=*), OPTIONAL, INTENT(IN) :: label
+        LOGICAL, OPTIONAL, INTENT(IN) :: zero
         !
         CLASS(environ_hessian), INTENT(INOUT) :: this
         !
@@ -144,12 +145,17 @@ CONTAINS
             laplacian_label = TRIM(ADJUSTL(label))//'_laplacian'
         END IF
         !
-        CALL this%laplacian%init(cell, laplacian_label)
+        CALL this%laplacian%init(cell, laplacian_label, zero)
         !
         this%cell => cell
         !
         ALLOCATE (this%of_r(3, 3, this%cell%nnr))
-        this%of_r = 0.D0
+        !
+        IF (PRESENT(zero)) THEN ! see init_environ_density
+            IF (zero) this%of_r = 0.D0
+        ELSE
+            this%of_r = 0.D0
+        END IF
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE init_environ_hessian

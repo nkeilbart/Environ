@@ -46,6 +46,7 @@ MODULE class_boundary_ionic
     USE class_cell
     USE class_density
     USE class_function_erfc
+    USE class_function_gaussian
     USE class_functions
     USE class_gradient
     USE class_hessian
@@ -387,11 +388,11 @@ CONTAINS
             ! the boundary and its derivatives are accumulated sphere by sphere on the
             ! boxes of grid points that the spheres reach (erfc_product_boundary),
             ! without a hessian on the host. Solvent-aware boundaries need that
-            ! hessian and use the original procedure.
+            ! hessian: erfc_product_boundary returns it to them.
             !
             lproduct = .FALSE.
             !
-            IF (this%derivatives_method == 'lowmem' .AND. .NOT. this%solvent_aware) THEN
+            IF (this%derivatives_method == 'lowmem') THEN
                 !
                 SELECT TYPE (spheres => this%soft_spheres%array)
                     !
@@ -402,11 +403,11 @@ CONTAINS
                 !
             END IF
             !
-            IF (nh .AND. .NOT. lproduct) THEN
+            IF (nh) THEN
                 !
                 IF (this%solvent_aware) THEN
                     hess => this%hessian
-                ELSE
+                ELSE IF (.NOT. lproduct) THEN
                     ALLOCATE (hess)
                     !
                     CALL hess%init(cell)
@@ -427,7 +428,19 @@ CONTAINS
                     !
                 TYPE IS (environ_function_erfc)
                     !
-                    IF (nh .AND. nl) THEN
+                    IF (nh .AND. nl .AND. this%solvent_aware) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, lapl%of_r, dsurf%of_r, &
+                                                   hess%of_r)
+                        !
+                    ELSE IF (nh .AND. this%solvent_aware) THEN
+                        !
+                        CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
+                                                   grad%of_r, dsurf=dsurf%of_r, &
+                                                   hess=hess%of_r)
+                        !
+                    ELSE IF (nh .AND. nl) THEN
                         !
                         CALL erfc_product_boundary(spheres, cell, bound_tol, scal%of_r, &
                                                    grad%of_r, lapl%of_r, dsurf%of_r)
@@ -534,6 +547,8 @@ CONTAINS
                 !
                 IF (nh) THEN
                     !
+                    hess%of_r = 0.D0 ! the routine below adds to it
+                    !
                     CALL dsurface_of_boundary(nss, local, gradloc, hessloc, grad, hess, dsurf)
                     !
                     IF (nl) lapl%of_r = hess%trace()
@@ -613,6 +628,12 @@ CONTAINS
                     IF (nl .AND. .NOT. nh) CALL laplloc(1)%init(cell)
                     !
                     IF (nh) CALL hessloc(1)%init(cell)
+                    !
+                    ! the contributions of the spheres are added to these fields
+                    !
+                    IF (nl .AND. .NOT. nh) lapl%of_r = 0.D0
+                    !
+                    IF (nh) hess%of_r = 0.D0
                     !
                     DO i = 1, nss
                         !
@@ -954,15 +975,16 @@ CONTAINS
         !
         CLASS(environ_boundary_ionic), INTENT(INOUT) :: this
         !
-        INTEGER :: i, j, k
+        INTEGER :: i, j, k, nnr
+        LOGICAL :: ldevice
+        REAL(DP) :: flux(3)
         !
-        TYPE(environ_density) :: aux, prod
+        TYPE(environ_density) :: aux, prod, smeared
         TYPE(environ_gradient) :: auxg, field
         TYPE(environ_hessian) :: hessloc, auxh
         !
         TYPE(environ_density), ALLOCATABLE :: local(:)
         TYPE(environ_gradient), ALLOCATABLE :: gradloc(:)
-        REAL(DP), ALLOCATABLE :: ion_field(:)
         !
         CHARACTER(LEN=80) :: routine = 'calc_ion_field_partial'
         !
@@ -976,7 +998,6 @@ CONTAINS
             !
             ALLOCATE (local(n))
             ALLOCATE (gradloc(n))
-            ALLOCATE (ion_field(n))
             !
             !----------------------------------------------------------------------------
             !
@@ -992,30 +1013,77 @@ CONTAINS
                 !
             END DO
             !
-            CALL hessloc%init(cell)
+            CALL hessloc%init(cell, zero=.FALSE.)
+            ! (work fields that are written in full before they are read are not set
+            ! to zero: hessloc, aux, prod, and auxh when it only lives on the device)
             !
             !----------------------------------------------------------------------------
             ! Compute field
             !
-            CALL aux%init(cell)
+            CALL aux%init(cell, zero=.FALSE.)
             !
             aux%of_r = this%electrons%density%of_r + this%ions%density%of_r
             !
             CALL field%init(cell)
             !
+            !----------------------------------------------------------------------------
+            ! With soft spheres that are error functions and Gaussian smeared ions,
+            ! which generate their fields with kernels, the hessians and the
+            ! integrals that contain them are kept on the device (ldevice): the field,
+            ! the hessian of the potential of a smeared ion, the hessian of a soft
+            ! sphere and the density of the smeared ion are placed there, the gradient
+            ! of sphere i and the product of the other spheres are copied there for
+            ! the terms of that sphere, and fa_hessian_flux integrates. The field is
+            ! also copied to the host, for the terms that are still computed there.
+            !
+            ldevice = .FALSE.
+            !
+            SELECT TYPE (spheres => this%soft_spheres%array)
+                !
+            TYPE IS (environ_function_erfc)
+                !
+                SELECT TYPE (ions => this%ions%smeared_ions%array)
+                    !
+                TYPE IS (environ_function_gaussian)
+                    ldevice = .TRUE.
+                    !
+                END SELECT
+                !
+            END SELECT
+            !
+            nnr = cell%nnr
+            !
+            IF (ldevice) CALL device_enter_array(3 * nnr, field%of_r, .FALSE.)
+            !
             CALL electrostatics%grad_v_h_of_rho_r(cell%nnr, aux%of_r, field%of_r)
+            !
+            IF (ldevice) CALL device_update_host_array(3 * nnr, field%of_r)
             !
             !----------------------------------------------------------------------------
             ! Compute field flux
             !
-            ion_field = 0.D0
+            ! (the flux itself, which the original code integrated here for every
+            ! sphere, was not used and is not computed)
+            !
             this%partial_of_ion_field = 0.D0
             !
-            CALL prod%init(cell)
+            CALL prod%init(cell, zero=.FALSE.)
             !
-            CALL auxg%init(cell)
+            CALL auxh%init(cell, zero=.NOT. ldevice)
             !
-            CALL auxh%init(cell)
+            IF (ldevice) THEN
+                !
+                CALL smeared%init(cell, zero=.FALSE.)
+                !
+                CALL smeared%device_enter(.FALSE.)
+                !
+                CALL device_enter_array(9 * nnr, hessloc%of_r, .FALSE.)
+                !
+                CALL device_enter_array(9 * nnr, auxh%of_r, .FALSE.)
+                !
+            ELSE
+                CALL auxg%init(cell)
+            END IF
             !
             DO i = 1, n
                 prod%of_r = 1.D0
@@ -1027,26 +1095,46 @@ CONTAINS
                     prod%of_r = prod%of_r * local(j)%of_r
                 END DO
                 !
-                CALL field%scalar_product(gradloc(i), aux) ! here aux is the normal field
-                !
-                aux%of_r = -aux%of_r * prod%of_r
-                ion_field(i) = aux%integrate()
+                IF (ldevice) THEN
+                    !
+                    CALL prod%device_enter(.TRUE.)
+                    !
+                    CALL device_enter_array(3 * nnr, gradloc(i)%of_r, .TRUE.)
+                    !
+                END IF
                 !
                 DO j = 1, n
                     !
                     !--------------------------------------------------------------------
                     ! This is pretty ugly, is there a faster way to implement this?
                     !
-                    CALL this%ions%smeared_ions%array(j)%density(aux, .TRUE.)
-                    !
-                    CALL electrostatics%hess_v_h_of_rho_r(cell%nnr, aux%of_r, &
-                                                          hessloc%of_r)
-                    !
-                    CALL hessloc%scalar_product(gradloc(i), auxg)
+                    IF (ldevice) THEN
+                        !
+                        CALL this%ions%smeared_ions%array(j)%density(smeared, .TRUE.)
+                        !
+                        CALL electrostatics%hess_v_h_of_rho_r(cell%nnr, smeared%of_r, &
+                                                              hessloc%of_r)
+                        !
+                        CALL fa_hessian_flux(nnr, cell%ir_end, hessloc%of_r, &
+                                             gradloc(i)%of_r, prod%of_r, flux)
+                        !
+                        CALL env_mp_sum(flux, cell%dfft%comm)
+                        !
+                        flux = flux * cell%domega
+                    ELSE
+                        !
+                        CALL this%ions%smeared_ions%array(j)%density(aux, .TRUE.)
+                        !
+                        CALL electrostatics%hess_v_h_of_rho_r(cell%nnr, aux%of_r, &
+                                                              hessloc%of_r)
+                        !
+                        CALL hessloc%scalar_product(gradloc(i), auxg)
+                        !
+                        flux = auxg%scalar_product_density(prod)
+                    END IF
                     !
                     this%partial_of_ion_field(:, i, j) = &
-                        this%partial_of_ion_field(:, i, j) - &
-                        auxg%scalar_product_density(prod)
+                        this%partial_of_ion_field(:, i, j) - flux
                     !
                     IF (i == j) THEN
                         !
@@ -1055,11 +1143,23 @@ CONTAINS
                         !
                         CALL this%soft_spheres%array(i)%hessian(auxh, .TRUE.)
                         !
-                        CALL auxh%scalar_product(field, auxg)
+                        IF (ldevice) THEN
+                            !
+                            CALL fa_hessian_flux(nnr, cell%ir_end, auxh%of_r, field%of_r, &
+                                                 prod%of_r, flux)
+                            !
+                            CALL env_mp_sum(flux, cell%dfft%comm)
+                            !
+                            flux = flux * cell%domega
+                        ELSE
+                            !
+                            CALL auxh%scalar_product(field, auxg)
+                            !
+                            flux = auxg%scalar_product_density(prod)
+                        END IF
                         !
                         this%partial_of_ion_field(:, i, j) = &
-                            this%partial_of_ion_field(:, i, j) + &
-                            auxg%scalar_product_density(prod)
+                            this%partial_of_ion_field(:, i, j) + flux
                         !
                     ELSE
                         !
@@ -1085,15 +1185,37 @@ CONTAINS
                     !
                 END DO
                 !
+                IF (ldevice) THEN
+                    !
+                    CALL prod%device_delete()
+                    !
+                    CALL device_delete_array(3 * nnr, gradloc(i)%of_r)
+                    !
+                END IF
+                !
             END DO
+            !
+            IF (ldevice) THEN
+                !
+                CALL device_delete_array(3 * nnr, field%of_r)
+                !
+                CALL device_delete_array(9 * nnr, hessloc%of_r)
+                !
+                CALL device_delete_array(9 * nnr, auxh%of_r)
+                !
+                CALL smeared%device_delete()
+                !
+                CALL smeared%destroy()
+                !
+            ELSE
+                CALL auxg%destroy()
+            END IF
             !
             CALL field%destroy()
             !
             CALL prod%destroy()
             !
             CALL aux%destroy()
-            !
-            CALL auxg%destroy()
             !
             CALL auxh%destroy()
             !
@@ -1111,6 +1233,53 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_ion_field_partial
+    !------------------------------------------------------------------------------------
+    !>
+    !! flux(j) = sum over the first n points (the points owned by this process) of
+    !! (hess(:, j) . grad) * prod: what scalar_product of a hessian with a gradient
+    !! followed by scalar_product_density with prod gives, without the volume
+    !! element and without storing the vector field
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE fa_hessian_flux(nnr, n, hess, grad, prod, flux)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr, n
+        REAL(DP), INTENT(IN) :: hess(3, 3, nnr), grad(3, nnr), prod(nnr)
+        !
+        REAL(DP), INTENT(OUT) :: flux(3)
+        !
+        INTEGER :: i
+        REAL(DP) :: f1, f2, f3
+        !
+        !--------------------------------------------------------------------------------
+        !
+        f1 = 0.D0
+        f2 = 0.D0
+        f3 = 0.D0
+        !
+        !$acc parallel loop copyin(hess, grad, prod) reduction(+:f1, f2, f3)
+        DO i = 1, n
+            !
+            f1 = f1 + (hess(1, 1, i) * grad(1, i) + hess(2, 1, i) * grad(2, i) + &
+                       hess(3, 1, i) * grad(3, i)) * prod(i)
+            !
+            f2 = f2 + (hess(1, 2, i) * grad(1, i) + hess(2, 2, i) * grad(2, i) + &
+                       hess(3, 2, i) * grad(3, i)) * prod(i)
+            !
+            f3 = f3 + (hess(1, 3, i) * grad(1, i) + hess(2, 3, i) * grad(2, i) + &
+                       hess(3, 3, i) * grad(3, i)) * prod(i)
+            !
+        END DO
+        !
+        flux(1) = f1
+        flux(2) = f2
+        flux(3) = f3
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE fa_hessian_flux
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !

@@ -86,6 +86,21 @@ component. To get the original order on the device as well, remove the
 `calc_force_fft` (`src/core_fft.f90`); the loop then runs on the host and needs
 `!$acc update host(auxg)` in front of it.
 
+### Force of a boundary that depends on the core electrons
+
+For an electronic boundary in 'full' mode with Gaussian cores,
+`calc_force_of_dboundary_dions` in `src/boundary_electronic.f90` no longer stores the
+derivative of the boundary with respect to the position of an ion on the grid. The
+gradient of the core is generated on the device, and the kernel `sccs_core_force`
+multiplies it by the derivative of the switching function and accumulates the integral
+with the derivative of the energy and the spurious force, where the original code made
+three whole-grid statements, `update_modulus`, `integrate` and three `DOT_PRODUCT`
+per ion on the host. The sums are accumulated in the loop, so they can differ from
+`DOT_PRODUCT` in the last digits; total forces of the two tests that use this mode are
+identical to the printed digits on both builds. To go back, remove the binding of
+`force_of_dboundary_dions` in `environ_boundary_electronic`: the general procedure of
+`class_boundary` is then used.
+
 ### What was compared with what
 
 Two kinds of check were made during the work, and they should not be confused:
@@ -319,9 +334,45 @@ device and back at every call costs more than the loops. For 32 water molecules 
 108x108x160 grid: 19 ms per call offloaded with copies, 9 ms as host loops, 32 ms
 before the kernels.
 
-The same holds for the kernels that update the derivatives of the solvent-aware
-interface (`sa_*_kernel` in `src/boundary.f90`): against the original statements, in
-the same run, identical with gfortran and within 1e-16 relative with nvfortran.
+The kernels that update the derivatives of the solvent-aware interface
+(`sa_*_kernel` in `src/boundary.f90`) were host loops for the same reason: against the
+original statements, in the same run, identical with gfortran and within 1e-16
+relative with nvfortran. They are now offloaded, because `solvent_aware_boundary`
+places everything it works on (local interface, probe, filling function, derivatives
+of the interface and of the convolution) on the device once, for its duration, and
+copies the fields of the boundary back at the end. The filling function, the
+interface, the modulus of the gradient of the convolution and the derivative of the
+surface are computed by kernels too (`sa_fill_kernel`, `sa_d2fill_kernel`,
+`sa_interface_kernel`, `sa_modulus_kernel`, `sa_dsurface_kernel`), with the operations
+of the statements they replace in the same order; on the device `EXP` and the error
+function of the filling function are those of the device. Total energies and forces of
+the `pw_solvent-aware` tests are identical to the host loops to the printed digits on
+both builds. A solvent-aware electronic (SCCS) boundary is itself built on the device
+as well (`boundary_of_density` in `src/boundary_electronic.f90`): its hessian is
+computed and chained there (`sccs_chain_hessian`, and the trace and surface derivative
+in `calc_dsurface` of `src/boundary.f90` when called with `on_device`), and all its
+fields are brought to the host at the end of the step; they are not kept on the device
+between steps. The interface function, its gradient, laplacian, hessian and surface
+derivative are not copied to the host by the build: it sets `sa_handover`, and
+`solvent_aware_boundary`, which `update` calls right after it, finds them on the device
+and copies the corrected fields to the host. To switch the hand-over off, set `lhand`
+to `.FALSE.` in `boundary_of_density`. Energies and forces of the tests are again
+identical to the printed digits on both builds. To build it on the host as before, set
+`ldevice = .NOT. this%solvent_aware` in `boundary_of_density`. A solvent-aware
+soft-sphere boundary with the 'lowmem' derivatives is built sphere by sphere on boxes
+of grid points like the other soft-sphere boundaries (`erfc_product_boundary`, which
+returns the hessian of the product to it); energies and forces of its test are
+identical to the original procedure to the printed digits on both builds. To go back,
+restore `.AND. .NOT. this%solvent_aware` in the test of `boundary_of_functions`
+(`src/boundary_ionic.f90`) that selects the product. To go back to host loops, remove the `device_enter` calls in
+`solvent_aware_boundary`: the kernels then copy their arguments at every call, which
+is slower than the original loops, so remove their directives as well.
+
+The corrected hessian is only read by `sa_dsurface_kernel` and is deleted afterwards.
+The probe is computed again only if the cell or its origin changes.
+With FFT derivatives `boundary_of_density` computes none for a solvent-aware boundary,
+and places none on the device:
+`solvent_aware_boundary` takes them from the corrected interface.
 
 Against the original whole-array expressions, in the same run, every element of every
 field (42 runs of the test suites with a dielectric, uniform and with regions, both
@@ -367,12 +418,22 @@ relative with gfortran and 5e-15 with nvfortran, its density derivative within 9
 and 4e-16 on every grid point.
 
 The two routines of the forces, `calc_ion_field_partial` and
-`calc_field_aware_dboundary_dions`, are **left as they were, on purpose**. They still
-generate every sphere over the whole grid and keep one array per ion; on the
-field-aware test (3 atoms, 144^3 grid) they take about 2.1 s of a 4.8 s run on the
-GPU build.
+`calc_field_aware_dboundary_dions`, keep the algorithm of the original code: they
+still generate every sphere over the whole grid and keep one array per ion, and their
+cost grows with the square to the cube of the number of ions. Only the heaviest part
+of `calc_ion_field_partial` was moved, without changing what is computed: for every
+pair of ions the hessian of the potential of the smeared ion, the hessian of the soft
+sphere and their integrals stay on the device (`fa_hessian_flux`), work fields that
+are written in full are not set to zero, and the flux of each sphere, which was
+integrated but never used, is not computed. The integrals are accumulated in the loop
+instead of by `DOT_PRODUCT`. On the field-aware test (3 atoms, 144^3 grid) the forces
+are identical to the original code to the eight printed digits on both builds, and the
+time in `calc_fenviron` on the GPU build went from 2.17 s to 1.40 s; about half of
+what is left is `calc_field_aware_dboundary_dions`, which runs on the host as before
+(the derivative of an error function with respect to its width has no kernel).
 
-The reason is that the forces they produce do not agree with the energy. Finite
+The routines were not restructured further because the forces they produce do not
+agree with the energy. Finite
 differences on the molecule of `tests/pw_field-aware` (`pw.in` with `fa-ss.in`), SCF
 converged to 1e-10, GPU build, atom 1 displaced by +-0.01 bohr:
 
@@ -401,7 +462,8 @@ corrected expression has been derived or tested:
   `field_max`) that term is zero and the contribution of the boundary to the force
   vanishes.
 
-Nothing was changed in these routines: the behaviour is the one of the original code.
+The expressions of these routines were not changed: the behaviour is the one of the
+original code.
 To repeat the check, run the test input with `conv_thr = 1.D-10` at the original
 positions and with the x (or y) coordinate of the first atom changed by +0.01 and
 -0.01 bohr, and compare `-(E(+) - E(-)) / 0.02` with the force printed for that atom;
@@ -411,12 +473,51 @@ routines can be restructured like the other two: every term of
 lives on the box of that sphere, and the hessian of the potential of a smeared ion,
 which is now transformed once for every pair of ions, only depends on one of them.
 
+## Speed and memory
+
+Whole `pw.x` runs with QE 7.6. "Before" is the code with the CMake build inside QE but
+without the kernels, built in the same way. GPU: NVHPC 26.11, RTX 5080, 1 rank. CPU:
+GCC 15.2, 4 ranks. Shortest of three runs (one run for "before", except the first
+line), on an otherwise idle machine. The first two cases are 32 water molecules (96
+atoms) on a 108x108x160 grid. The GPU memory is the peak of the whole run, QE included.
+
+| Case | GPU before | GPU now | CPU before | CPU now | GPU memory before | now |
+|---|---|---|---|---|---|---|
+| SCCS boundary | 26.7 s | 4.4 s | 16.8 s | 14.3 s | 4943 MB | 5339 MB |
+| Soft spheres | 403 s | 5.3 s | 156 s | 27.5 s | 5040 MB | 5273 MB |
+| Solvent-aware, SCCS | 104 s | 6.5 s | 47.2 s | 34.5 s | 2090 MB | 2588 MB |
+| Field-aware, soft spheres | 27.8 s | 3.8 s | 13.2 s | 7.8 s | 1986 MB | 2231 MB |
+| Linearized PB, SCCS | 11.6 s | 2.2 s | 7.1 s | 6.1 s | 1511 MB | 1837 MB |
+
+Before the kernels nearly all of Environ ran on the host also in the GPU build, with one
+process. Soft spheres gain on the CPU as well, because each sphere is evaluated only on
+its box. The highest peak memory of a CPU rank is not larger than before in these runs.
+
+## Peak memory of the CPU build
+
+With the kernels the CPU build reports a higher peak memory on an SCCS run with a
+surface term (32 water molecules (96 atoms), 108x108x160 grid, 4 ranks: 2641 MB before the
+kernels, 2763 MB after), although no array was added. The difference is freed memory
+that the C library keeps on its heap, not memory in use: with a fixed threshold for
+separate mappings (`MALLOC_MMAP_THRESHOLD_=131072` in the environment) the same
+binary peaks at 2614 MB, below the original code, at the price of 15% more run time.
+
+The trigger was the work array of `calc_dsurface_fft` with the six components of the
+hessian (22 MB per rank here): glibc raises the size up to which it serves requests
+from the heap to the largest block freed so far, up to 32 MB, and the hessian of nine
+components that the original code allocated was above that limit. The work array is
+now two arrays of three components, the size of a gradient, which brings the peak to
+2724 MB. The remaining 83 MB are the same effect from the other work arrays and
+depend on the grid size; they were not pursued.
+
 ## CPU runs are not reproducible to the last digit
 
 Two runs of the same CPU binary on the same input can give energies that differ by
-1e-7 to 1e-6 Ry (observed on a 96-atom soft-sphere system; among the small tests,
-`tests/pw_mt` with `neutral.in` and `dielectric-default.in` shows it within seconds).
-This predates the kernels and does not come from Environ:
+1e-7 to 1e-5 Ry. On a 96-atom water box with soft spheres, runs of one unchanged
+commit differed by up to 8e-6 Ry; in a set of 24 small cases run twice with the same
+binary, 19 were identical to the printed digits and 5 differed by 1e-8 to 1.3e-6 Ry.
+Among the small tests, `tests/pw_mt` with `neutral.in` and `dielectric-default.in`
+shows it within seconds. This predates the kernels and does not come from Environ:
 
 - QE's FFTW3 driver (`FFTXlib/src/fft_scalar.FFTW3.f90` in the QE tree) creates its
   plans with `FFTW_MEASURE`. FFTW then times several algorithms at start-up and keeps
@@ -424,13 +525,13 @@ This predates the kernels and does not come from Environ:
   differently. Every FFT can therefore differ in its last digit between runs.
 - Environ's iterative solvers stop when a residual falls below a tolerance. A
   last-digit difference can change the iteration at which they stop, which turns
-  1e-15 into 1e-7 to 1e-6 Ry in the energy. Plain QE without Environ, with the same
+  1e-15 into 1e-7 to 1e-5 Ry in the energy. Plain QE without Environ, with the same
   binary, agreed to printed precision.
 - Ruled out by test: uninitialized memory (`MALLOC_PERTURB_`), address randomization,
   and the number of MPI ranks (1 rank also varies).
 - The GPU build is reproducible: it uses the device FFT library.
 
-Consequences: CPU energies of two commits can only be compared down to about 1e-6 Ry
+Consequences: CPU energies of two commits can only be compared down to about 1e-5 Ry
 with a normal build. Element-by-element checks made inside one run are not affected.
 
 ### An example where it shows: `ms_gcs`
