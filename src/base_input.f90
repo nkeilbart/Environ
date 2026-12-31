@@ -242,6 +242,10 @@ MODULE env_base_input
     LOGICAL :: lvolume = .FALSE.
     LOGICAL :: lsurface = .FALSE.
     !
+    LOGICAL :: env_mixing = .FALSE.
+    ! screen the change of the density with the dielectric in the density mixing of the
+    ! calling program (needs support in the calling program, see install/qe-patches)
+    !
     !------------------------------------------------------------------------------------
     !
     NAMELIST /environ/ &
@@ -252,7 +256,7 @@ MODULE env_base_input
         env_electrolyte_ntyp, cion, cionmax, rion, zion, temperature, &
         electrolyte_linearized, electrolyte_entropy, sc_permittivity, &
         sc_carrier_density, sc_electrode_chg, sc_chg_thr, env_external_charges, &
-        env_dielectric_regions, lsurface, lvolume
+        env_dielectric_regions, lsurface, lvolume, env_mixing
     !
     !=---------------------------------------------------------------------------------=!
 !     BOUNDARY Namelist Input Parameters

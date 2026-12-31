@@ -100,6 +100,7 @@ MODULE class_setup
         LOGICAL :: lstatic = .FALSE.
         LOGICAL :: loptical = .FALSE.
         LOGICAL :: lsurface = .FALSE.
+        LOGICAL :: lmixing = .FALSE.
         LOGICAL :: lvolume = .FALSE.
         LOGICAL :: lconfine = .FALSE.
         LOGICAL :: lexternals = .FALSE.
@@ -206,6 +207,7 @@ MODULE class_setup
         PROCEDURE :: is_restart
         PROCEDURE :: has_solvent
         PROCEDURE :: has_electrostatics
+        PROCEDURE :: has_mixing
         !
         PROCEDURE, PRIVATE :: set_flags => set_environ_flags
         !
@@ -280,6 +282,7 @@ CONTAINS
         this%lstatic = .FALSE.
         this%loptical = .FALSE.
         this%lsurface = .FALSE.
+        this%lmixing = .FALSE.
         this%lvolume = .FALSE.
         this%lconfine = .FALSE.
         this%lexternals = .FALSE.
@@ -851,6 +854,24 @@ CONTAINS
         !--------------------------------------------------------------------------------
     END FUNCTION has_electrostatics
     !------------------------------------------------------------------------------------
+    !>
+    !! Whether Environ screens the change of the density in the mixing of the calling
+    !! program
+    !------------------------------------------------------------------------------------
+    LOGICAL FUNCTION has_mixing(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_setup), INTENT(IN) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        has_mixing = this%lmixing
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION has_mixing
+    !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !
     !                               PRIVATE HELPER METHODS
@@ -1041,6 +1062,8 @@ CONTAINS
         this%lsmearedions = this%lelectrostatic
         this%lboundary = this%lsolvent .OR. this%lelectrolyte
         this%lgradient = this%ldielectric .OR. field_aware .OR. lsurface
+        !
+        this%lmixing = env_mixing .AND. this%lstatic .AND. this%lelectrostatic
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE set_derived_flags
@@ -1662,6 +1685,7 @@ CONTAINS
         CALL env_print_clock('env_upd_elec')
         !
         CALL env_print_clock('env_calc_v')
+        CALL env_print_clock('env_mixing')
         !
         CALL env_print_clock('env_calc_e')
         !

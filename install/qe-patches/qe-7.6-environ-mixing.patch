@@ -1,0 +1,87 @@
+--- a/PW/src/mix_rho.f90
++++ b/PW/src/mix_rho.f90
+@@ -116,9 +116,16 @@
+   USE ldaU,             ONLY : ldmx
+   USE oscdft_functions, ONLY : oscdft_constrain_ns
+ #endif
++#if defined (__ENVIRON)
++  USE plugin_flags,     ONLY : use_environ
++#endif
+   !
+   IMPLICIT NONE
+   !
++#if defined (__ENVIRON)
++  LOGICAL :: lscreened
++#endif
++  !
+   ! ... First the I/O variable
+   !
+   INTEGER, INTENT(IN) :: iter
+@@ -508,7 +515,14 @@
+      !
+   ELSE IF ( imix == 2 ) THEN
+      !
++#if defined (__ENVIRON)
++     ! ... Thomas-Fermi screening in the dielectric of Environ, if requested
++     lscreened = .FALSE.
++     IF ( use_environ .AND. .NOT. lgcscf ) CALL environ_screening( rhout_m, lscreened )
++     IF ( .NOT. lscreened ) CALL approx_screening2( rhout_m, rhoin_m )
++#else
+      CALL approx_screening2( rhout_m, rhoin_m )
++#endif
+      !
+   END IF
+   !
+@@ -1704,6 +1718,52 @@
+   !
+ END SUBROUTINE approx_screening
+ !
++#if defined (__ENVIRON)
++!----------------------------------------------------------------------------
++SUBROUTINE environ_screening( drho, applied )
++  !----------------------------------------------------------------------------
++  !! As approx_screening2, with the Coulomb interaction in the dielectric of
++  !! Environ (env_mixing in environ.in). If applied is .FALSE., drho is unchanged.
++  !
++  USE kinds,               ONLY : DP
++  USE gvect,               ONLY : ngm, gstart
++  USE control_flags,       ONLY : ngm0
++  USE fft_base,            ONLY : dfftp
++  USE fft_rho,             ONLY : rho_r2g, rho_g2r
++  USE environ_base_module, ONLY : environ
++  !
++  IMPLICIT NONE
++  !
++  TYPE(mix_type), INTENT(INOUT) :: drho
++  LOGICAL, INTENT(OUT) :: applied
++  !
++  REAL(DP), ALLOCATABLE :: auxr(:)
++  COMPLEX(DP), ALLOCATABLE :: auxg(:,:)
++  !
++  applied = .FALSE.
++  IF ( .NOT. environ%setup%has_mixing() ) RETURN
++  !
++  ALLOCATE( auxr(dfftp%nnr), auxg(ngm,1) )
++  !
++  !$acc update host( drho%of_g )
++  auxg = ( 0.D0, 0.D0 )
++  auxg(gstart:ngm0,1) = drho%of_g(gstart:ngm0,1)
++  !
++  CALL rho_g2r( dfftp, auxg(:,1), auxr )
++  CALL environ%calc%screen_drho( dfftp%nnr, auxr, applied )
++  !
++  IF ( applied ) THEN
++     CALL rho_r2g( dfftp, auxr, auxg )
++     drho%of_g(gstart:ngm0,1) = auxg(gstart:ngm0,1)
++     IF ( gstart == 2 ) drho%of_g(1,1) = ( 0.D0, 0.D0 )
++     !$acc update device( drho%of_g )
++  END IF
++  !
++  DEALLOCATE( auxr, auxg )
++  !
++END SUBROUTINE environ_screening
++#endif
++!
+ !----------------------------------------------------------------------------
+ SUBROUTINE approx_screening2( drho, rhobest )
+   !----------------------------------------------------------------------------
