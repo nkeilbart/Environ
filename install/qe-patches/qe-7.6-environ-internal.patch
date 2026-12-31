@@ -1,0 +1,24 @@
+diff --git a/external/environ.cmake b/external/environ.cmake
+index 1f51ec012..9c21079f7 100644
+--- a/external/environ.cmake
++++ b/external/environ.cmake
+@@ -3,7 +3,18 @@
+ ###########################################################
+ if(QE_ENABLE_ENVIRON)
+     if(QE_ENABLE_ENVIRON MATCHES "INTERNAL|internal")
+-        message(FATAL_ERROR "Not yet implemented. Use QE_ENABLE_ENVIRON=EXTERNAL")
++        # Environ sources are compiled as part of this build. ENVIRON_ROOT points
++        # to the Environ source tree (default: external/environ).
++        if(NOT ENVIRON_ROOT)
++            set(ENVIRON_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/environ)
++        endif()
++        if(NOT EXISTS ${ENVIRON_ROOT}/CMakeLists.txt)
++            message(FATAL_ERROR "No Environ CMake build found in ENVIRON_ROOT=${ENVIRON_ROOT}")
++        endif()
++        message(STATUS "Building Environ from ${ENVIRON_ROOT}")
++        add_subdirectory(${ENVIRON_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/environ)
++        add_library(qe_environ INTERFACE)
++        target_link_libraries(qe_environ INTERFACE env_src)
+     else()
+         message(STATUS "Linking external Environ library")
+         add_library(qe_environ INTERFACE)

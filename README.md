@@ -43,6 +43,7 @@
 
     Note that Environ now uses its own FFTXlib and UtilXlib libraries modeled
     respectively after the FFTXlib and UtilXlib libraries of QE 6.7
+    (except when it is compiled as part of the QE cmake build, see below)
 
     If there are any problems with the QE compilation step, look for solutions
     on the PW-forum, or refer to the Quantum ESPRESSO documentation and/or website:
@@ -100,6 +101,22 @@
    - more information can be found at https://gitlab.com/QEF/q-e/-/wikis/Developers/CMake-build-system
 
 3. compile desired QE package as described above
+
+Alternatively, Environ can be compiled as part of the QE cmake build, without a
+separate Environ configure step. This builds the Environ libraries used by QE, not
+the standalone programs in `programs/`. QE 7.6 does not implement this option yet and
+needs a small patch to `external/environ.cmake`, provided with Environ:
+
+1. from the QE root, apply the patch with
+
+   - `patch -p1 < <absolute_path_to_Environ>/install/qe-patches/qe-7.6-environ-internal.patch`
+
+2. from the build directory, configure with
+
+   - `cmake -DQE_ENABLE_ENVIRON=INTERNAL -DENVIRON_ROOT=<absolute_path_to_Environ> <...> ..`
+   - in this mode Environ uses the FFTXlib and UtilXlib of QE (and so the FFT backend
+     selected for QE) instead of its bundled copies, which `./configure` and `make`
+     still use
 
 If using cmake, modify the ESPRESSO_ROOT variable in the following files to reflect the build dir:
 

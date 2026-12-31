@@ -438,7 +438,7 @@ CONTAINS
         CALL env_fft_type_init(this%dfft, smap, 'rho', .TRUE., .TRUE., comm, at, bg, &
                                gcutm, nyfft=1, nmany=1)
         !
-        this%dfft%rho_clock_label = 'fft'
+        this%dfft%rho_clock_label = 'env_fft' ! distinct from the host program FFT clocks
         !
         CALL env_sticks_map_deallocate(smap)
         !
