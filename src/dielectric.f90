@@ -410,16 +410,7 @@ CONTAINS
         !
         CLASS(environ_dielectric), INTENT(INOUT) :: this
         !
-        INTEGER :: i
-        !
-        REAL(DP), ALLOCATABLE :: dlogeps(:)
-        REAL(DP), ALLOCATABLE :: d2eps(:)
-        !
-        REAL(DP), ALLOCATABLE :: deps_dback(:)
-        REAL(DP), ALLOCATABLE :: dlogeps_dback(:)
-        REAL(DP), ALLOCATABLE :: d2eps_dback2(:)
-        REAL(DP), ALLOCATABLE :: d2eps_dbackdbound(:)
-        REAL(DP), ALLOCATABLE :: gradepsmod2(:)
+        LOGICAL :: lelectronic
         !
         CHARACTER(LEN=80) :: routine = 'dielectric_of_boundary'
         !
@@ -428,170 +419,97 @@ CONTAINS
         IF (.NOT. ALLOCATED(this%boundary%gradient%of_r)) &
             CALL io%error(routine, "Missing required gradient of boundary", 1)
         !
-        !--------------------------------------------------------------------------------
+        IF (this%need_factsqrt) THEN
+            !
+            IF (.NOT. ALLOCATED(this%boundary%laplacian%of_r)) &
+                CALL io%error(routine, "Missing required laplacian of boundary", 1)
+            !
+        END IF
+        !
+        SELECT TYPE (boundary => this%boundary)
+            !
+        TYPE IS (environ_boundary_electronic)
+            lelectronic = .TRUE.
+            !
+        CLASS DEFAULT
+            lelectronic = .FALSE.
+            !
+        END SELECT
         !
         ASSOCIATE (nnr => this%epsilon%cell%nnr, &
+                   ir_end => this%epsilon%cell%ir_end, &
                    eps => this%epsilon%of_r, &
                    deps => this%depsilon%of_r, &
                    const => this%background%of_r, &
                    scal => this%boundary%scaled%of_r, &
                    gradscal => this%boundary%gradient%of_r, &
-                   grad => this%gradient%of_r, &
-                   gradlog => this%gradlog%of_r, &
-                   gradscalmod => this%boundary%gradient%modulus%of_r, &
-                   laplscal => this%boundary%laplacian%of_r, &
-                   factsqrt => this%factsqrt%of_r, &
-                   gradback => this%gradbackground%of_r, &
-                   laplback => this%laplbackground%of_r, &
-                   gradbackmod => this%gradbackground%modulus%of_r)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (dlogeps(nnr))
-            !
-            IF (this%need_factsqrt) THEN
-                !
-                IF (.NOT. ALLOCATED(this%boundary%laplacian%of_r)) &
-                    CALL io%error(routine, "Missing required laplacian of boundary", 1)
-                !
-                ALLOCATE (d2eps(nnr))
-            END IF
-            !
-            IF (this%nregions > 0) THEN
-                ALLOCATE (deps_dback(nnr))
-                ALLOCATE (dlogeps_dback(nnr))
-                !
-                IF (this%need_factsqrt) THEN
-                    ALLOCATE (gradepsmod2(nnr))
-                    ALLOCATE (d2eps_dbackdbound(nnr))
-                    ALLOCATE (d2eps_dback2(nnr))
-                END IF
-                !
-            END IF
+                   gradscalmod => this%boundary%gradient%modulus%of_r)
             !
             !----------------------------------------------------------------------------
             ! Compute epsilon(r) and its derivative wrt boundary
             !
-            SELECT TYPE (boundary => this%boundary)
-                !
-            TYPE IS (environ_boundary_electronic)
-                !
-                eps = EXP(LOG(const) * (1.D0 - scal))
-                deps = -eps * LOG(const)
-                dlogeps = -LOG(const)
-                !
-                IF (this%need_factsqrt) d2eps = eps * LOG(const)**2
-                !
-                IF (this%nregions > 0) THEN
-                    deps_dback = eps * (1.D0 - scal) / const
-                    dlogeps_dback = (1.D0 - scal) / const
-                    !
-                    IF (this%need_factsqrt) THEN
-                        d2eps_dback2 = -deps_dback * scal / const
-                        !
-                        d2eps_dbackdbound = eps / const * &
-                                            (1.D0 - (1.D0 - scal) * LOG(const))
-                        !
-                    END IF
-                    !
-                END IF
-                !
-            CLASS DEFAULT
-                !
-                eps = 1.D0 + (const - 1.D0) * (1.D0 - scal)
-                deps = (1.D0 - const)
-                dlogeps = deps / eps
-                !
-                IF (this%need_factsqrt) d2eps = 0.D0
-                !
-                IF (this%nregions > 0) THEN
-                    deps_dback = 1.D0 - scal
-                    dlogeps_dback = deps_dback / eps
-                    !
-                    IF (this%need_factsqrt) THEN
-                        d2eps_dback2 = 0.D0
-                        d2eps_dbackdbound = -1.D0
-                    END IF
-                    !
-                END IF
-                !
-            END SELECT
+            CALL dielectric_epsilon_kernel(nnr, lelectronic, const, scal, eps, deps)
             !
             !----------------------------------------------------------------------------
-            ! If needed, compute derived quantites
+            ! If needed, compute derived quantites. Each kernel works out the
+            ! derivatives of epsilon that it needs point by point, from the same
+            ! expressions, so that no work array is used.
             !
-            DO i = 1, 3
-                gradlog(i, :) = dlogeps * gradscal(i, :)
+            IF (this%nregions <= 0) THEN
                 !
-                IF (this%nregions > 0) &
-                    gradlog(i, :) = gradlog(i, :) + dlogeps_dback * gradback(i, :)
+                CALL dielectric_gradient_kernel(nnr, ir_end, lelectronic, .TRUE., const, &
+                                                eps, deps, gradscal, this%gradlog%of_r, &
+                                                this%gradlog%modulus%of_r)
                 !
-            END DO
-            !
-            CALL this%gradlog%update_modulus()
-            !
-            DEALLOCATE (dlogeps)
-            !
-            IF (this%need_gradient) THEN
+                IF (this%need_gradient) &
+                    CALL dielectric_gradient_kernel(nnr, ir_end, lelectronic, .FALSE., &
+                                                    const, eps, deps, gradscal, &
+                                                    this%gradient%of_r, &
+                                                    this%gradient%modulus%of_r)
                 !
-                DO i = 1, 3
-                    grad(i, :) = deps * gradscal(i, :)
-                    !
-                    IF (this%nregions > 0) &
-                        grad(i, :) = grad(i, :) + deps_dback * gradback(i, :)
-                    !
-                END DO
+                IF (this%need_factsqrt) &
+                    CALL dielectric_factsqrt_kernel(nnr, lelectronic, const, eps, deps, &
+                                                    gradscalmod, &
+                                                    this%boundary%laplacian%of_r, &
+                                                    this%factsqrt%of_r)
                 !
-                CALL this%gradient%update_modulus()
+            ELSE
                 !
-            END IF
-            !
-            IF (this%need_factsqrt) THEN
-                !
-                IF (this%nregions <= 0) THEN
+                ASSOCIATE (gradback => this%gradbackground%of_r, &
+                           gradbackmod => this%gradbackground%modulus%of_r)
                     !
-                    factsqrt = (d2eps - 0.5D0 * deps**2 / eps) * gradscalmod**2 + &
-                               deps * laplscal
+                    CALL dielectric_gradient_regions_kernel(nnr, ir_end, lelectronic, &
+                                                            .TRUE., const, scal, eps, &
+                                                            deps, gradscal, gradback, &
+                                                            this%gradlog%of_r, &
+                                                            this%gradlog%modulus%of_r)
                     !
-                ELSE
+                    IF (this%need_gradient) &
+                        CALL dielectric_gradient_regions_kernel(nnr, ir_end, lelectronic, &
+                                                                .FALSE., const, scal, eps, &
+                                                                deps, gradscal, gradback, &
+                                                                this%gradient%of_r, &
+                                                                this%gradient%modulus%of_r)
                     !
-                    CALL this%boundary%gradient%scalar_product(this%gradbackground, &
-                                                               this%factsqrt)
-                    !
-                    IF (this%need_gradient) THEN
-                        gradepsmod2 = this%gradient%modulus%of_r**2
-                    ELSE
-                        gradepsmod2 = 0.D0
+                    IF (this%need_factsqrt) THEN
                         !
-                        DO i = 1, 3
+                        ASSOCIATE (laplscal => this%boundary%laplacian%of_r, &
+                                   laplback => this%laplbackground%of_r)
                             !
-                            gradepsmod2 = gradepsmod2 + &
-                                          (deps * gradscal(i, :) + &
-                                           deps_dback * gradback(i, :))**2
+                            CALL dielectric_factsqrt_regions_kernel(nnr, ir_end, &
+                                                                    lelectronic, &
+                                                                    this%need_gradient, &
+                                                                    const, scal, eps, deps, &
+                                                                    gradscal, gradscalmod, &
+                                                                    laplscal, gradback, &
+                                                                    gradbackmod, laplback, &
+                                                                    this%factsqrt%of_r)
                             !
-                        END DO
+                        END ASSOCIATE
                         !
                     END IF
                     !
-                    factsqrt = 2.D0 * d2eps_dbackdbound * factsqrt + &
-                               d2eps_dback2 * gradbackmod**2 + deps_dback * laplback + &
-                               d2eps * gradscalmod**2 + deps * laplscal - &
-                               0.5D0 * gradepsmod2 / eps
-                    !
-                END IF
-                !
-                factsqrt = factsqrt * 0.5D0 / e2 / fpi
-                DEALLOCATE (d2eps)
-            END IF
-            !
-            IF (this%nregions > 0) THEN
-                DEALLOCATE (deps_dback)
-                DEALLOCATE (dlogeps_dback)
-                !
-                IF (this%need_factsqrt) THEN
-                    DEALLOCATE (d2eps_dback2)
-                    DEALLOCATE (d2eps_dbackdbound)
-                END IF
+                END ASSOCIATE
                 !
             END IF
             !
@@ -601,9 +519,14 @@ CONTAINS
     END SUBROUTINE dielectric_of_boundary
     !------------------------------------------------------------------------------------
     !>
+    !! Polarization charge of the dielectric in the given potential. If dedielectric
+    !! is present it also receives the contribution of the dielectric to the
+    !! derivative of the energy with respect to the boundary, with the sign and the
+    !! values that calc_dedielectric_dboundary subtracts: both need the gradient of
+    !! the same potential, which is then only computed once.
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE dielectric_of_potential(this, charges, potential)
+    SUBROUTINE dielectric_of_potential(this, charges, potential, dedielectric)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -611,6 +534,7 @@ CONTAINS
         TYPE(environ_density), INTENT(IN) :: charges, potential
         !
         CLASS(environ_dielectric), INTENT(INOUT) :: this
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: dedielectric
         !
         TYPE(environ_gradient) :: gradient
         !
@@ -632,10 +556,18 @@ CONTAINS
         !
         CALL this%boundary%cores%derivatives%gradient(potential, gradient)
         !
-        CALL this%gradlog%scalar_product(gradient, this%density)
-        !
-        this%density%of_r = this%density%of_r / fpi / e2 + charges%of_r * &
-                            (1.D0 - this%epsilon%of_r) / this%epsilon%of_r
+        ASSOCIATE (nnr => charges%cell%nnr, &
+                   ir_end => charges%cell%ir_end)
+            !
+            CALL dielectric_polarization_kernel(nnr, ir_end, this%gradlog%of_r, &
+                                                gradient%of_r, charges%of_r, &
+                                                this%epsilon%of_r, this%density%of_r)
+            !
+            IF (PRESENT(dedielectric)) &
+                CALL dielectric_deboundary_kernel(nnr, ir_end, gradient%of_r, &
+                                                  this%depsilon%of_r, dedielectric%of_r)
+            !
+        END ASSOCIATE
         !
         CALL gradient%destroy()
         !
@@ -953,6 +885,368 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE print_environ_dielectric
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                      KERNELS OF THE DIELECTRIC OF THE BOUNDARY
+    !
+    ! Plain-array kernels. The permittivity is exp(log(const) * (1 - scal)) for an
+    ! electronic boundary and 1 + (const - 1) * (1 - scal) otherwise; its derivatives
+    ! with respect to the boundary and to the background follow from it and are
+    ! computed where they are used.
+    !
+    ! They are ordinary loops also when compiled with OpenACC. The fields of the
+    ! boundary that they read and the fields of the dielectric that they write are
+    ! kept on the host, and copying them to the device and back at every call takes
+    ! longer than the loops themselves (96 water molecules, 108x108x160 grid: 19 ms
+    ! per call offloaded, 9 ms on the host). They can be offloaded once those fields
+    ! are kept on the device.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! eps = permittivity, deps = its derivative with respect to the boundary
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_epsilon_kernel(n, lelectronic, const, scal, eps, deps)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        LOGICAL, INTENT(IN) :: lelectronic
+        REAL(DP), INTENT(IN) :: const(n), scal(n)
+        !
+        REAL(DP), INTENT(OUT) :: eps(n), deps(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (lelectronic) THEN
+            !
+            DO i = 1, n
+                eps(i) = EXP(LOG(const(i)) * (1.D0 - scal(i)))
+                deps(i) = -eps(i) * LOG(const(i))
+            END DO
+            !
+        ELSE
+            !
+            DO i = 1, n
+                eps(i) = 1.D0 + (const(i) - 1.D0) * (1.D0 - scal(i))
+                deps(i) = (1.D0 - const(i))
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_epsilon_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! grad = gradient of the logarithm of the permittivity (llog) or of the
+    !! permittivity, for a uniform background: the corresponding derivative with
+    !! respect to the boundary times the gradient of the boundary. Its modulus is
+    !! updated on the first ir_end points, as update_modulus does.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_gradient_kernel(n, ir_end, lelectronic, llog, const, eps, &
+                                          deps, gradscal, grad, modulus)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: lelectronic, llog
+        REAL(DP), INTENT(IN) :: const(n), eps(n), deps(n), gradscal(3, n)
+        !
+        REAL(DP), INTENT(OUT) :: grad(3, n)
+        REAL(DP), INTENT(INOUT) :: modulus(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: c
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (.NOT. llog) THEN
+                c = deps(i)
+            ELSE IF (lelectronic) THEN
+                c = -LOG(const(i))
+            ELSE
+                c = deps(i) / eps(i)
+            END IF
+            !
+            grad(1, i) = c * gradscal(1, i)
+            grad(2, i) = c * gradscal(2, i)
+            grad(3, i) = c * gradscal(3, i)
+            !
+            IF (i <= ir_end) &
+                modulus(i) = SQRT(grad(1, i)**2 + grad(2, i)**2 + grad(3, i)**2)
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_gradient_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Same as dielectric_gradient_kernel with a background that depends on the
+    !! position (dielectric regions): plus the derivative with respect to the
+    !! background times the gradient of the background
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_gradient_regions_kernel(n, ir_end, lelectronic, llog, const, &
+                                                  scal, eps, deps, gradscal, gradback, &
+                                                  grad, modulus)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: lelectronic, llog
+        REAL(DP), INTENT(IN) :: const(n), scal(n), eps(n), deps(n)
+        REAL(DP), INTENT(IN) :: gradscal(3, n), gradback(3, n)
+        !
+        REAL(DP), INTENT(OUT) :: grad(3, n)
+        REAL(DP), INTENT(INOUT) :: modulus(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: c, cb
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (lelectronic) THEN
+                cb = eps(i) * (1.D0 - scal(i)) / const(i)
+            ELSE
+                cb = 1.D0 - scal(i)
+            END IF
+            ! derivative of the permittivity with respect to the background
+            !
+            IF (.NOT. llog) THEN
+                c = deps(i)
+            ELSE IF (lelectronic) THEN
+                c = -LOG(const(i))
+                cb = (1.D0 - scal(i)) / const(i)
+            ELSE
+                c = deps(i) / eps(i)
+                cb = cb / eps(i)
+            END IF
+            !
+            grad(1, i) = c * gradscal(1, i)
+            grad(1, i) = grad(1, i) + cb * gradback(1, i)
+            grad(2, i) = c * gradscal(2, i)
+            grad(2, i) = grad(2, i) + cb * gradback(2, i)
+            grad(3, i) = c * gradscal(3, i)
+            grad(3, i) = grad(3, i) + cb * gradback(3, i)
+            !
+            IF (i <= ir_end) &
+                modulus(i) = SQRT(grad(1, i)**2 + grad(2, i)**2 + grad(3, i)**2)
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_gradient_regions_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! factsqrt = (d2eps - deps**2 / (2 eps)) * |grad scal|**2 + deps * lapl scal,
+    !! scaled by 1 / (2 e2 fpi), for a uniform background; d2eps is the second
+    !! derivative of the permittivity with respect to the boundary
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_factsqrt_kernel(n, lelectronic, const, eps, deps, gradscalmod, &
+                                          laplscal, factsqrt)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        LOGICAL, INTENT(IN) :: lelectronic
+        REAL(DP), INTENT(IN) :: const(n), eps(n), deps(n), gradscalmod(n), laplscal(n)
+        !
+        REAL(DP), INTENT(OUT) :: factsqrt(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: d2eps, f
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (lelectronic) THEN
+                d2eps = eps(i) * LOG(const(i))**2
+            ELSE
+                d2eps = 0.D0
+            END IF
+            !
+            f = (d2eps - 0.5D0 * deps(i)**2 / eps(i)) * gradscalmod(i)**2 + &
+                deps(i) * laplscal(i)
+            !
+            factsqrt(i) = f * 0.5D0 / e2 / fpi
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_factsqrt_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! Same as dielectric_factsqrt_kernel with a background that depends on the
+    !! position (dielectric regions). The scalar product of the gradients of the
+    !! boundary and of the background, and the modulus of the gradient of the
+    !! permittivity when that gradient is stored (lgradient), are only defined on the
+    !! first ir_end points and are zero on the others.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_factsqrt_regions_kernel(n, ir_end, lelectronic, lgradient, &
+                                                  const, scal, eps, deps, gradscal, &
+                                                  gradscalmod, laplscal, gradback, &
+                                                  gradbackmod, laplback, factsqrt)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        LOGICAL, INTENT(IN) :: lelectronic, lgradient
+        REAL(DP), INTENT(IN) :: const(n), scal(n), eps(n), deps(n)
+        REAL(DP), INTENT(IN) :: gradscal(3, n), gradscalmod(n), laplscal(n)
+        REAL(DP), INTENT(IN) :: gradback(3, n), gradbackmod(n), laplback(n)
+        !
+        REAL(DP), INTENT(OUT) :: factsqrt(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: d2eps, deps_dback, d2eps_dback2, d2eps_dbackdbound
+        REAL(DP) :: dot, g1, g2, g3, gradepsmod2, f
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (lelectronic) THEN
+                d2eps = eps(i) * LOG(const(i))**2
+                deps_dback = eps(i) * (1.D0 - scal(i)) / const(i)
+                d2eps_dback2 = -deps_dback * scal(i) / const(i)
+                !
+                d2eps_dbackdbound = eps(i) / const(i) * &
+                                    (1.D0 - (1.D0 - scal(i)) * LOG(const(i)))
+                !
+            ELSE
+                d2eps = 0.D0
+                deps_dback = 1.D0 - scal(i)
+                d2eps_dback2 = 0.D0
+                d2eps_dbackdbound = -1.D0
+            END IF
+            !
+            IF (i <= ir_end) THEN
+                !
+                dot = gradscal(1, i) * gradback(1, i) + gradscal(2, i) * gradback(2, i) + &
+                      gradscal(3, i) * gradback(3, i)
+                !
+            ELSE
+                dot = 0.D0
+            END IF
+            !
+            g1 = deps(i) * gradscal(1, i)
+            g1 = g1 + deps_dback * gradback(1, i)
+            g2 = deps(i) * gradscal(2, i)
+            g2 = g2 + deps_dback * gradback(2, i)
+            g3 = deps(i) * gradscal(3, i)
+            g3 = g3 + deps_dback * gradback(3, i)
+            !
+            IF (.NOT. lgradient) THEN
+                gradepsmod2 = 0.D0
+                gradepsmod2 = gradepsmod2 + g1**2
+                gradepsmod2 = gradepsmod2 + g2**2
+                gradepsmod2 = gradepsmod2 + g3**2
+            ELSE IF (i <= ir_end) THEN
+                gradepsmod2 = SQRT(g1**2 + g2**2 + g3**2)**2
+            ELSE
+                gradepsmod2 = 0.D0
+            END IF
+            !
+            f = 2.D0 * d2eps_dbackdbound * dot + &
+                d2eps_dback2 * gradbackmod(i)**2 + deps_dback * laplback(i) + &
+                d2eps * gradscalmod(i)**2 + deps(i) * laplscal(i) - &
+                0.5D0 * gradepsmod2 / eps(i)
+            !
+            factsqrt(i) = f * 0.5D0 / e2 / fpi
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_factsqrt_regions_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! density = gradlog . gradv / (fpi e2) + charges * (1 - eps) / eps; the scalar
+    !! product is only defined on the first ir_end points (the points owned by this
+    !! process) and is zero on the others
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_polarization_kernel(n, ir_end, gradlog, gradv, charges, eps, &
+                                              density)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: gradlog(3, n), gradv(3, n), charges(n), eps(n)
+        !
+        REAL(DP), INTENT(OUT) :: density(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: dot
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (i <= ir_end) THEN
+                !
+                dot = gradlog(1, i) * gradv(1, i) + gradlog(2, i) * gradv(2, i) + &
+                      gradlog(3, i) * gradv(3, i)
+                !
+            ELSE
+                dot = 0.D0
+            END IF
+            !
+            density(i) = dot / fpi / e2 + charges(i) * (1.D0 - eps(i)) / eps(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_polarization_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! de = |gradv|**2 * deps / (2 fpi e2) on the first ir_end points, zero on the
+    !! others: what calc_dedielectric_dboundary subtracts from the derivative of the
+    !! energy with respect to the boundary
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dielectric_deboundary_kernel(n, ir_end, gradv, deps, de)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: gradv(3, n), deps(n)
+        !
+        REAL(DP), INTENT(OUT) :: de(n)
+        !
+        INTEGER :: i
+        REAL(DP) :: modulus
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO i = 1, n
+            !
+            IF (i <= ir_end) THEN
+                modulus = SQRT(gradv(1, i)**2 + gradv(2, i)**2 + gradv(3, i)**2)
+            ELSE
+                modulus = 0.D0
+            END IF
+            !
+            de(i) = modulus**2 * deps(i) * 0.5D0 / fpi / e2
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dielectric_deboundary_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

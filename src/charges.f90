@@ -379,7 +379,7 @@ CONTAINS
     !>
     !!
     !------------------------------------------------------------------------------------
-    SUBROUTINE charges_of_potential(this, potential)
+    SUBROUTINE charges_of_potential(this, potential, dedielectric)
         !--------------------------------------------------------------------------------
         !
         IMPLICIT NONE
@@ -387,15 +387,14 @@ CONTAINS
         CLASS(environ_charges), INTENT(IN) :: this
         TYPE(environ_density), INTENT(IN) :: potential
         !
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: dedielectric
+        ! see dielectric_of_potential
+        !
         TYPE(environ_density) :: tot_charge_density
         !
         CHARACTER(LEN=80) :: routine = 'charges_of_potential'
         !
         !--------------------------------------------------------------------------------
-        !
-        CALL tot_charge_density%init(potential%cell)
-        !
-        tot_charge_density%of_r = this%density%of_r
         !
         IF (this%include_electrolyte) THEN
             !
@@ -404,13 +403,6 @@ CONTAINS
             !
             CALL this%electrolyte%of_potential(potential)
             !
-            !----------------------------------------------------------------------------
-            ! The electrolyte charges are required in the total charge for the
-            ! calculation of the dielectric polarization
-            !
-            tot_charge_density%of_r = tot_charge_density%of_r + &
-                                      this%electrolyte%density%of_r
-            !
         END IF
         !
         IF (this%include_dielectric) THEN
@@ -418,11 +410,29 @@ CONTAINS
             IF (.NOT. ASSOCIATED(this%dielectric)) &
                 CALL io%error(routine, "Missing expected charge component", 1)
             !
-            CALL this%dielectric%of_potential(tot_charge_density, potential)
+            IF (this%include_electrolyte) THEN
+                !
+                !------------------------------------------------------------------------
+                ! The electrolyte charges are required in the total charge for the
+                ! calculation of the dielectric polarization
+                !
+                CALL tot_charge_density%init(potential%cell)
+                !
+                tot_charge_density%of_r = this%density%of_r
+                !
+                tot_charge_density%of_r = tot_charge_density%of_r + &
+                                          this%electrolyte%density%of_r
+                !
+                CALL this%dielectric%of_potential(tot_charge_density, potential, &
+                                                  dedielectric)
+                !
+                CALL tot_charge_density%destroy()
+                !
+            ELSE
+                CALL this%dielectric%of_potential(this%density, potential, dedielectric)
+            END IF
             !
         END IF
-        !
-        CALL tot_charge_density%destroy()
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE charges_of_potential

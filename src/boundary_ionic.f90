@@ -1207,6 +1207,8 @@ CONTAINS
         CLASS(environ_boundary_ionic), INTENT(INOUT) :: this
         !
         INTEGER :: i, j
+        LOGICAL :: done
+        REAL(DP) :: flux
         !
         TYPE(environ_density), ALLOCATABLE :: local(:)
         !
@@ -1216,6 +1218,59 @@ CONTAINS
         CHARACTER(LEN=80) :: routine = 'calc_ion_field'
         !
         !--------------------------------------------------------------------------------
+        !
+        !--------------------------------------------------------------------------------
+        ! Soft spheres (error functions centered on the ions): the flux through each
+        ! sphere is accumulated on its box of grid points, with the spheres that reach
+        ! it, and no sphere is stored on the grid. The field is kept on the device.
+        !
+        done = .FALSE.
+        !
+        SELECT TYPE (spheres => this%unscaled_spheres%array)
+            !
+        TYPE IS (environ_function_erfc)
+            !
+            IF (ALL(spheres%dim == 0)) THEN
+                !
+                ASSOCIATE (cell => this%scaled%cell, &
+                           n => this%ions%number, &
+                           electrostatics => this%cores%electrostatics)
+                    !
+                    CALL aux%init(cell)
+                    !
+                    aux%of_r = this%electrons%density%of_r + this%ions%density%of_r
+                    !
+                    CALL field%init(cell)
+                    !
+                    CALL device_enter_array(SIZE(field%of_r), field%of_r, .FALSE.)
+                    !
+                    CALL electrostatics%grad_v_h_of_rho_r(cell%nnr, aux%of_r, field%of_r)
+                    !
+                    DO i = 1, n
+                        !
+                        CALL erfc_gradient_dot_others_integral(spheres, i, cell, &
+                                                               field%of_r, flux)
+                        !
+                        this%ion_field(i) = -flux
+                    END DO
+                    !
+                    CALL device_delete_array(SIZE(field%of_r), field%of_r)
+                    !
+                    CALL field%destroy()
+                    !
+                    CALL aux%destroy()
+                    !
+                END ASSOCIATE
+                !
+                done = .TRUE.
+            END IF
+            !
+        END SELECT
+        !
+        IF (done) RETURN
+        !
+        !--------------------------------------------------------------------------------
+        ! Any other kind of function: generate each of them over the whole grid
         !
         ASSOCIATE (cell => this%scaled%cell, &
                    n => this%ions%number, &
@@ -1302,6 +1357,7 @@ CONTAINS
         CLASS(environ_boundary_ionic), INTENT(INOUT) :: this
         !
         INTEGER :: i, j, k
+        LOGICAL :: done
         !
         TYPE(environ_density) :: prod
         TYPE(environ_gradient) :: auxg
@@ -1311,6 +1367,52 @@ CONTAINS
         CHARACTER(LEN=80) :: routine = 'calc_dion_field_drho'
         !
         !--------------------------------------------------------------------------------
+        !
+        !--------------------------------------------------------------------------------
+        ! Soft spheres (error functions centered on the ions): the gradient of each
+        ! sphere times the other spheres is computed in one go on its box of grid
+        ! points and stays on the device for the transform
+        !
+        done = .FALSE.
+        !
+        SELECT TYPE (spheres => this%unscaled_spheres%array)
+            !
+        TYPE IS (environ_function_erfc)
+            !
+            IF (ALL(spheres%dim == 0)) THEN
+                !
+                ASSOCIATE (cell => this%scaled%cell, &
+                           n => this%ions%number, &
+                           electrostatics => this%cores%electrostatics)
+                    !
+                    CALL auxg%init(cell)
+                    !
+                    CALL device_enter_array(SIZE(auxg%of_r), auxg%of_r, .FALSE.)
+                    !
+                    DO i = 1, n
+                        !
+                        CALL erfc_gradient_times_others(spheres, i, cell, auxg%of_r)
+                        !
+                        CALL electrostatics%field_of_grad_rho(cell%nnr, auxg%of_r, &
+                                                              this%dion_field_drho(i)%of_r)
+                        !
+                    END DO
+                    !
+                    CALL device_delete_array(SIZE(auxg%of_r), auxg%of_r)
+                    !
+                    CALL auxg%destroy()
+                    !
+                END ASSOCIATE
+                !
+                done = .TRUE.
+            END IF
+            !
+        END SELECT
+        !
+        IF (done) RETURN
+        !
+        !--------------------------------------------------------------------------------
+        ! Any other kind of function: generate each of them over the whole grid
         !
         ASSOCIATE (cell => this%scaled%cell, &
                    n => this%ions%number, &

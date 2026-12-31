@@ -763,7 +763,6 @@ CONTAINS
         TYPE(environ_density) :: fillfrac
         TYPE(environ_density) :: d2fill
         !
-        TYPE(environ_density) :: denloc
         TYPE(environ_gradient) :: gradloc
         TYPE(environ_density) :: laplloc
         TYPE(environ_hessian) :: hessloc
@@ -869,22 +868,9 @@ CONTAINS
                 !
                 IF (nh) THEN
                     !
-                    DO i = 1, 3
-                        !
-                        DO j = 1, 3
-                            !
-                            hess%of_r(i, j, :) = &
-                                hess%of_r(i, j, :) * (1.D0 - fill%of_r) - &
-                                dfill%of_r * &
-                                (grad%of_r(i, :) * gradloc%of_r(j, :) + &
-                                 grad%of_r(j, :) * gradloc%of_r(i, :)) + &
-                                (1.D0 - loc%of_r) * &
-                                (d2fill%of_r * gradloc%of_r(i, :) * gradloc%of_r(j, :) + &
-                                 dfill%of_r * hessloc%of_r(i, j, :))
-                            !
-                        END DO
-                        !
-                    END DO
+                    CALL sa_hessian_kernel(cell%nnr, fill%of_r, dfill%of_r, d2fill%of_r, &
+                                           loc%of_r, grad%of_r, gradloc%of_r, &
+                                           hessloc%of_r, hess%of_r)
                     !
                     CALL hessloc%destroy()
                     !
@@ -892,17 +878,10 @@ CONTAINS
                 !
                 IF (nl) THEN
                     !
-                    CALL denloc%init(cell)
-                    !
-                    CALL grad%scalar_product(gradloc, denloc)
-                    !
-                    lapl%of_r = &
-                        lapl%of_r * (1.D0 - fill%of_r) - &
-                        2.D0 * denloc%of_r * dfill%of_r + &
-                        (1.D0 - loc%of_r) * (d2fill%of_r * gradloc%modulus%of_r**2 + &
-                                             dfill%of_r * laplloc%of_r)
-                    !
-                    CALL denloc%destroy()
+                    CALL sa_laplacian_kernel(cell%nnr, cell%ir_end, fill%of_r, dfill%of_r, &
+                                             d2fill%of_r, loc%of_r, grad%of_r, &
+                                             gradloc%of_r, gradloc%modulus%of_r, &
+                                             laplloc%of_r, lapl%of_r)
                     !
                     CALL laplloc%destroy()
                     !
@@ -912,13 +891,8 @@ CONTAINS
                 !
                 IF (ng) THEN
                     !
-                    DO i = 1, 3
-                        !
-                        grad%of_r(i, :) = &
-                            grad%of_r(i, :) * (1.D0 - fill%of_r) + &
-                            gradloc%of_r(i, :) * (1.D0 - loc%of_r) * dfill%of_r
-                        !
-                    END DO
+                    CALL sa_gradient_kernel(cell%nnr, fill%of_r, dfill%of_r, loc%of_r, &
+                                            gradloc%of_r, grad%of_r)
                     !
                     CALL gradloc%destroy()
                     !
@@ -1273,6 +1247,143 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE print_setup
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                        KERNELS OF THE SOLVENT-AWARE BOUNDARY
+    !
+    ! Plain-array kernels for the derivatives of the solvent-aware interface
+    ! s = loc + (1 - loc) * fill, with fill a function of the convolution of loc with
+    ! the probe: each derivative of the local interface is updated in one pass with
+    ! the derivatives of that convolution (gradloc, laplloc, hessloc). They are
+    ! ordinary loops also when compiled with OpenACC, as the fields they work on are
+    ! kept on the host.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! hess(i,j) = hess(i,j) * (1 - fill) - dfill * (grad(i) gradloc(j) + grad(j)
+    !! gradloc(i)) + (1 - loc) * (d2fill gradloc(i) gradloc(j) + dfill hessloc(i,j)),
+    !! with grad the gradient of the local interface
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_hessian_kernel(n, fill, dfill, d2fill, loc, grad, gradloc, hessloc, &
+                                 hess)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: fill(n), dfill(n), d2fill(n), loc(n)
+        REAL(DP), INTENT(IN) :: grad(3, n), gradloc(3, n), hessloc(3, 3, n)
+        !
+        REAL(DP), INTENT(INOUT) :: hess(3, 3, n)
+        !
+        INTEGER :: i, j, k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO k = 1, n
+            !
+            DO i = 1, 3
+                !
+                DO j = 1, 3
+                    !
+                    hess(i, j, k) = &
+                        hess(i, j, k) * (1.D0 - fill(k)) - &
+                        dfill(k) * &
+                        (grad(i, k) * gradloc(j, k) + &
+                         grad(j, k) * gradloc(i, k)) + &
+                        (1.D0 - loc(k)) * &
+                        (d2fill(k) * gradloc(i, k) * gradloc(j, k) + &
+                         dfill(k) * hessloc(i, j, k))
+                    !
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_hessian_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! lapl = lapl * (1 - fill) - 2 (grad . gradloc) dfill + (1 - loc) * (d2fill
+    !! |gradloc|**2 + dfill laplloc); the scalar product is only defined on the first
+    !! ir_end points (the points owned by this process) and is zero on the others
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_laplacian_kernel(n, ir_end, fill, dfill, d2fill, loc, grad, gradloc, &
+                                   gradlocmod, laplloc, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n, ir_end
+        REAL(DP), INTENT(IN) :: fill(n), dfill(n), d2fill(n), loc(n)
+        REAL(DP), INTENT(IN) :: grad(3, n), gradloc(3, n), gradlocmod(n), laplloc(n)
+        !
+        REAL(DP), INTENT(INOUT) :: lapl(n)
+        !
+        INTEGER :: k
+        REAL(DP) :: dot
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO k = 1, n
+            !
+            IF (k <= ir_end) THEN
+                !
+                dot = grad(1, k) * gradloc(1, k) + grad(2, k) * gradloc(2, k) + &
+                      grad(3, k) * gradloc(3, k)
+                !
+            ELSE
+                dot = 0.D0
+            END IF
+            !
+            lapl(k) = &
+                lapl(k) * (1.D0 - fill(k)) - &
+                2.D0 * dot * dfill(k) + &
+                (1.D0 - loc(k)) * (d2fill(k) * gradlocmod(k)**2 + &
+                                   dfill(k) * laplloc(k))
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_laplacian_kernel
+    !------------------------------------------------------------------------------------
+    !>
+    !! grad = grad * (1 - fill) + gradloc * (1 - loc) * dfill
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE sa_gradient_kernel(n, fill, dfill, loc, gradloc, grad)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: fill(n), dfill(n), loc(n), gradloc(3, n)
+        !
+        REAL(DP), INTENT(INOUT) :: grad(3, n)
+        !
+        INTEGER :: i, k
+        !
+        !--------------------------------------------------------------------------------
+        !
+        DO k = 1, n
+            !
+            DO i = 1, 3
+                !
+                grad(i, k) = &
+                    grad(i, k) * (1.D0 - fill(k)) + &
+                    gradloc(i, k) * (1.D0 - loc(k)) * dfill(k)
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE sa_gradient_kernel
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------
