@@ -12,6 +12,7 @@ boundary.o : hessian.o
 boundary.o : io.o
 boundary.o : ions.o
 boundary.o : system.o
+boundary_electronic.o : ../UtilXlib/mp.o
 boundary_electronic.o : boundary.o
 boundary_electronic.o : boundary_tools.o
 boundary_electronic.o : constants.o
@@ -100,6 +101,7 @@ core_1da.o : semiconductor_base.o
 core_container.o : core.o
 core_container.o : io.o
 core_fft.o : ../FFTXlib/fft_interfaces.o
+core_fft.o : ../FFTXlib/fft_types.o
 core_fft.o : ../UtilXlib/mp.o
 core_fft.o : cell.o
 core_fft.o : constants.o
@@ -321,6 +323,7 @@ solver_fixedpoint.o : solver.o
 solver_fixedpoint.o : solver_direct.o
 solver_fixedpoint.o : solver_gradient.o
 solver_fixedpoint.o : solver_iterative.o
+solver_gradient.o : ../UtilXlib/mp.o
 solver_gradient.o : charges.o
 solver_gradient.o : constants.o
 solver_gradient.o : core_container.o

@@ -239,6 +239,19 @@ CONTAINS
             CALL io%error(routine, "Mismatch in domains of charges and potential", 1)
         !
         !--------------------------------------------------------------------------------
+        ! Without corrections the potential is computed directly into v, also when v
+        ! and charges are the same object: the Poisson solver of the core reads its
+        ! input completely before it writes its output
+        !
+        IF (.NOT. this%cores%has_corrections) THEN
+            !
+            CALL this%cores%electrostatics%poisson(charges, v)
+            !
+            RETURN
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
         ! Using a local variable for the potential because the routine may be
         ! called with the same argument for charges and potential
         !

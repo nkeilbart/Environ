@@ -48,6 +48,8 @@ MODULE class_density
     !
     PRIVATE
     !
+    PUBLIC :: device_enter_array, device_delete_array, device_copyout_array
+    !
     !------------------------------------------------------------------------------------
     !>
     !!
@@ -90,6 +92,12 @@ MODULE class_density
         PROCEDURE :: euclidean_norm => euclidean_norm_environ_density
         PROCEDURE :: quadratic_mean => quadratic_mean_environ_density
         PROCEDURE :: scalar_product => scalar_product_environ_density
+        !
+        PROCEDURE :: device_enter => device_enter_environ_density
+        PROCEDURE :: device_delete => device_delete_environ_density
+        PROCEDURE :: device_copyout => device_copyout_environ_density
+        PROCEDURE :: device_update_host => device_update_host_environ_density
+        PROCEDURE :: device_update_device => device_update_device_environ_density
         !
         PROCEDURE :: dipole_of_origin
         PROCEDURE :: quadrupole_of_origin
@@ -438,6 +446,207 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END FUNCTION scalar_product_environ_density
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                                   DEVICE METHODS
+    !
+    ! Place the values of the density on the accelerator for a stretch of work, so
+    ! that OpenACC kernels called with of_r find it there and do not copy it at every
+    ! call. Without OpenACC these routines do nothing.
+    !
+    ! While a density is on the device, the code that owns it is responsible for
+    ! calling device_update_host/device_update_device around any section that reads
+    ! or writes of_r on the host.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Maps of_r to the device, with (copy = .TRUE.) or without its current values
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_enter_environ_density(this, copy)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(IN) :: this
+        LOGICAL, INTENT(IN) :: copy
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL device_enter_array(SIZE(this%of_r), this%of_r, copy)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_enter_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Removes of_r from the device without copying its values back
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_delete_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(IN) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL device_delete_array(SIZE(this%of_r), this%of_r)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_delete_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Copies the device values of of_r to the host and removes it from the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_copyout_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL device_copyout_array(SIZE(this%of_r), this%of_r)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_copyout_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Copies the device values of of_r to the host, if of_r is on the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_update_host_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(INOUT) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL device_update_host_array(SIZE(this%of_r), this%of_r)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_update_host_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Copies the host values of of_r to the device, if of_r is on the device
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_update_device_environ_density(this)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_density), INTENT(IN) :: this
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL device_update_device_array(SIZE(this%of_r), this%of_r)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_update_device_environ_density
+    !------------------------------------------------------------------------------------
+    !>
+    !! Plain-array workers of the device methods
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_enter_array(n, a, copy)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        LOGICAL, INTENT(IN) :: copy
+        !
+        !--------------------------------------------------------------------------------
+        !
+        IF (copy) THEN
+            !$acc enter data copyin(a)
+        ELSE
+            !$acc enter data create(a)
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_enter_array
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_delete_array(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc exit data delete(a)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_delete_array
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_copyout_array(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(INOUT) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc exit data copyout(a)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_copyout_array
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_update_host_array(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(INOUT) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc update host(a) if_present
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_update_host_array
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE device_update_device_array(n, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc update device(a) if_present
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE device_update_device_array
     !------------------------------------------------------------------------------------
     !------------------------------------------------------------------------------------
     !

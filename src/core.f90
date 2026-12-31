@@ -76,6 +76,7 @@ MODULE class_core
         PROCEDURE :: divergence => calc_divergence
         PROCEDURE :: laplacian => calc_laplacian
         PROCEDURE :: hessian => calc_hessian
+        PROCEDURE :: dsurface => calc_dsurface
         !
         PROCEDURE :: calc_convolution_density
         PROCEDURE :: calc_convolution_gradient
@@ -240,6 +241,30 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_hessian
+    !------------------------------------------------------------------------------------
+    !>
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_dsurface(this, f, grad, dsurf, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(environ_core), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: f
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: grad
+        TYPE(environ_density), INTENT(INOUT) :: dsurf
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: lapl
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_dsurface'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL io%error(routine, "Not implemented", 1)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_dsurface
     !------------------------------------------------------------------------------------
     !>
     !!

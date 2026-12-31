@@ -33,6 +33,7 @@ MODULE class_solver_gradient
     !------------------------------------------------------------------------------------
     !
     USE class_io, ONLY: io
+    USE env_mp, ONLY: env_mp_sum
     !
     USE environ_param, ONLY: DP, e2, fpi
     !
@@ -694,7 +695,8 @@ CONTAINS
         TYPE(environ_density), INTENT(INOUT) :: v
         TYPE(environ_semiconductor), OPTIONAL, INTENT(INOUT) :: semiconductor
         !
-        INTEGER :: i
+        INTEGER :: i, nnr, ir_end
+        LOGICAL :: lcorrections
         REAL(DP) :: rznew, rzold, alpha, beta, pAp, delta_qm, delta_en, shift
         TYPE(environ_density) :: r, z, p, Ap, invsqrt
         !
@@ -796,6 +798,30 @@ CONTAINS
             END IF
             !
             !----------------------------------------------------------------------------
+            ! The iterations run on the device when compiled with OpenACC: the fields
+            ! of the solver are placed there once, the Poisson solver and the kernels
+            ! below find them there. The corrections of the direct solver work on
+            ! the host, so z is synchronized around them.
+            !
+            nnr = cell%nnr
+            ir_end = cell%ir_end
+            lcorrections = this%direct%cores%has_corrections
+            !
+            CALL v%device_enter(.TRUE.)
+            !
+            CALL r%device_enter(.TRUE.)
+            !
+            CALL p%device_enter(.TRUE.)
+            !
+            CALL Ap%device_enter(.TRUE.)
+            !
+            CALL invsqrt%device_enter(.TRUE.)
+            !
+            CALL factsqrt%device_enter(.TRUE.)
+            !
+            CALL z%device_enter(.FALSE.)
+            !
+            !----------------------------------------------------------------------------
             ! Start gradient descent
             !
             DO i = 1, maxiter
@@ -803,13 +829,21 @@ CONTAINS
                 !------------------------------------------------------------------------
                 ! Apply preconditioner to new state
                 !
-                z%of_r = r%of_r * invsqrt%of_r
+                CALL pcg_multiply(nnr, r%of_r, invsqrt%of_r, z%of_r)
+                !
+                IF (lcorrections) CALL z%device_update_host()
                 !
                 CALL this%direct%poisson(z, z, electrolyte, semiconductor)
                 !
-                z%of_r = z%of_r * invsqrt%of_r
+                IF (lcorrections) CALL z%device_update_device()
                 !
-                rznew = r%scalar_product(z)
+                CALL pcg_scale(nnr, invsqrt%of_r, z%of_r)
+                !
+                rznew = pcg_dot(ir_end, r%of_r, z%of_r)
+                !
+                CALL env_mp_sum(rznew, cell%dfft%comm)
+                !
+                rznew = rznew * cell%domega
                 !
                 IF (ABS(rznew) < 1.D-30) &
                     CALL io%error(routine, "Null step in gradient descent iteration", 1)
@@ -824,24 +858,30 @@ CONTAINS
                 END IF
                 !
                 rzold = rznew
-                p%of_r = z%of_r + beta * p%of_r
                 !
                 !------------------------------------------------------------------------
+                ! New conjugate direction p and operator applied to it, Ap
                 !
-                Ap%of_r = factsqrt%of_r * z%of_r + r%of_r + beta * Ap%of_r
-                ! apply operator to conjugate direction
+                CALL pcg_directions(nnr, beta, z%of_r, r%of_r, factsqrt%of_r, p%of_r, &
+                                    Ap%of_r)
                 !
                 !------------------------------------------------------------------------
                 ! Step downhill
                 !
-                pAp = p%scalar_product(Ap)
+                pAp = pcg_dot(ir_end, p%of_r, Ap%of_r)
+                !
+                CALL env_mp_sum(pAp, cell%dfft%comm)
+                !
+                pAp = pAp * cell%domega
                 alpha = rzold / pAp
                 !
-                v%of_r = v%of_r + alpha * p%of_r
-                r%of_r = r%of_r - alpha * Ap%of_r
+                CALL pcg_step(nnr, alpha, p%of_r, Ap%of_r, v%of_r, r%of_r)
                 !
-                delta_en = r%euclidean_norm()
-                delta_qm = r%quadratic_mean()
+                delta_en = pcg_dot(ir_end, r%of_r, r%of_r)
+                !
+                CALL env_mp_sum(delta_en, cell%dfft%comm)
+                !
+                delta_qm = SQRT(delta_en / cell%nnt)
                 !
                 !------------------------------------------------------------------------
                 ! Print iteration results
@@ -877,6 +917,23 @@ CONTAINS
                 END IF
                 !
             END DO
+            !
+            !----------------------------------------------------------------------------
+            ! Bring the solution back to the host and release the device copies
+            !
+            CALL v%device_copyout()
+            !
+            CALL r%device_delete()
+            !
+            CALL z%device_delete()
+            !
+            CALL p%device_delete()
+            !
+            CALL Ap%device_delete()
+            !
+            CALL invsqrt%device_delete()
+            !
+            CALL factsqrt%device_delete()
             !
             !----------------------------------------------------------------------------
             ! In PBC the potential need to have zero average
@@ -1446,6 +1503,152 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE linearized_pb_sqrt
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                       KERNELS OF THE CONJUGATE GRADIENT ITERATION
+    !
+    ! Plain-array kernels, offloaded with OpenACC. The arrays are expected to be on
+    ! the device already (see generalized_sqrt); if they are not, each kernel copies
+    ! what it needs. Without OpenACC they are ordinary loops.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! c = a * b
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_multiply(n, a, b, c)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n), b(n)
+        !
+        REAL(DP), INTENT(OUT) :: c(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(a, b) copyout(c)
+        DO i = 1, n
+            c(i) = a(i) * b(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_multiply
+    !------------------------------------------------------------------------------------
+    !>
+    !! a = a * b
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_scale(n, b, a)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: b(n)
+        !
+        REAL(DP), INTENT(INOUT) :: a(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(b) copy(a)
+        DO i = 1, n
+            a(i) = a(i) * b(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_scale
+    !------------------------------------------------------------------------------------
+    !>
+    !! Sum of a * b over the first n points (the points owned by this process)
+    !!
+    !------------------------------------------------------------------------------------
+    FUNCTION pcg_dot(n, a, b) RESULT(dot)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: a(n), b(n)
+        !
+        REAL(DP) :: dot
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        dot = 0.D0
+        !
+        !$acc parallel loop copyin(a, b) reduction(+:dot)
+        DO i = 1, n
+            dot = dot + a(i) * b(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END FUNCTION pcg_dot
+    !------------------------------------------------------------------------------------
+    !>
+    !! p = z + beta * p and Ap = factsqrt * z + r + beta * Ap
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_directions(n, beta, z, r, factsqrt, p, Ap)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: beta
+        REAL(DP), INTENT(IN) :: z(n), r(n), factsqrt(n)
+        !
+        REAL(DP), INTENT(INOUT) :: p(n), Ap(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(z, r, factsqrt) copy(p, Ap)
+        DO i = 1, n
+            p(i) = z(i) + beta * p(i)
+            Ap(i) = factsqrt(i) * z(i) + r(i) + beta * Ap(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_directions
+    !------------------------------------------------------------------------------------
+    !>
+    !! v = v + alpha * p and r = r - alpha * Ap
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE pcg_step(n, alpha, p, Ap, v, r)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: n
+        REAL(DP), INTENT(IN) :: alpha
+        REAL(DP), INTENT(IN) :: p(n), Ap(n)
+        !
+        REAL(DP), INTENT(INOUT) :: v(n), r(n)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        !$acc parallel loop copyin(p, Ap) copy(v, r)
+        DO i = 1, n
+            v(i) = v(i) + alpha * p(i)
+            r(i) = r(i) - alpha * Ap(i)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE pcg_step
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

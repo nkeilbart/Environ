@@ -35,6 +35,7 @@ MODULE class_core_fft
     USE class_io, ONLY: io
     USE env_mp, ONLY: env_mp_sum
     !
+    USE env_fft_types, ONLY: env_fft_type_descriptor
     USE env_fft_interfaces, ONLY: env_fwfft, env_invfft
     !
     USE environ_param, ONLY: DP, pi, tpi, tpi2, fpi, e2
@@ -54,6 +55,9 @@ MODULE class_core_fft
     IMPLICIT NONE
     !
     PRIVATE
+    !
+    PUBLIC :: calc_gradient_fft, calc_laplacian_fft, calc_hessian_fft, calc_dsurface_fft
+    ! kernels, also used by core_fft_lowpass
     !
     !------------------------------------------------------------------------------------
     !>
@@ -82,6 +86,7 @@ MODULE class_core_fft
         PROCEDURE :: divergence => divergence_fft
         PROCEDURE :: laplacian => laplacian_fft
         PROCEDURE :: hessian => hessian_fft
+        PROCEDURE :: dsurface => dsurface_fft
         !
         PROCEDURE :: calc_convolution_density
         PROCEDURE :: calc_convolution_gradient
@@ -242,47 +247,9 @@ CONTAINS
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad
         !
-        INTEGER :: i
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, gaux
-        !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (gaux(nnr))
-            !
-            aux = CMPLX(f%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
-            !
-            !----------------------------------------------------------------------------
-            ! Multiply by (iG) to get (\grad_ipol a)(G)
-            !
-            DO i = 1, 3
-                gaux = (0.0_DP, 0.0_DP)
-                !
-                gaux(nl) = this%cell%g(i, :) * &
-                           CMPLX(-AIMAG(aux(nl)), REAL(aux(nl)), kind=DP)
-                !
-                IF (dfft%lgamma) &
-                    gaux(dfft%nlm) = CMPLX(REAL(gaux(nl)), -AIMAG(gaux(nl)), kind=DP)
-                !
-                CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
-                !
-                grad%of_r(i, :) = tpi * DBLE(gaux)
-                ! add the factor 2\pi/a missing in the definition of G
-                !
-            END DO
-            !
-            DEALLOCATE(aux)
-            DEALLOCATE(gaux)
-            !
-        END ASSOCIATE
+        CALL calc_gradient_fft(this%cell%dfft, this%cell%g, f%of_r, grad%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE gradient_fft
@@ -303,102 +270,9 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: div
         !
-        INTEGER :: n, i
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, gaux
-        COMPLEX(DP) :: fp, fm, aux1, aux2
-        !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl, &
-                   nlm => this%cell%dfft%nlm, &
-                   ngm => this%cell%dfft%ngm, &
-                   g => this%cell%g)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (gaux(nnr))
-            !
-            gaux = (0.0_DP, 0.0_DP)
-            !
-            IF (dfft%lgamma) THEN
-                !
-                !------------------------------------------------------------------------
-                ! Gamma tricks: perform 2 FFT's in a single shot
-                !
-                ! x and y
-                !
-                i = 1
-                aux = CMPLX(grad%of_r(i, :), grad%of_r(i + 1, :), kind=DP)
-                !
-                CALL env_fwfft('Rho', aux, dfft) ! bring a(i,r) to G-space, a(G)
-                !
-                !------------------------------------------------------------------------
-                ! Multiply by iG to get the gradient in G-space
-                !
-                DO n = 1, ngm
-                    fp = (aux(nl(n)) + aux(nlm(n))) * 0.5_DP
-                    fm = (aux(nl(n)) - aux(nlm(n))) * 0.5_DP
-                    aux1 = CMPLX(REAL(fp), AIMAG(fm), kind=DP)
-                    aux2 = CMPLX(AIMAG(fp), -REAL(fm), kind=DP)
-                    !
-                    gaux(nl(n)) = CMPLX(0.0_DP, g(i, n), kind=DP) * aux1 + &
-                                  CMPLX(0.0_DP, g(i + 1, n), kind=DP) * aux2
-                    !
-                END DO
-                !
-                !------------------------------------------------------------------------
-                ! z
-                !
-                i = 3
-                aux = CMPLX(grad%of_r(i, :), kind=DP)
-                !
-                CALL env_fwfft('Rho', aux, dfft) ! bring a(i, r) to G-space, a(G)
-                !
-                !------------------------------------------------------------------------
-                ! Multiply by iG to get the gradient in G-space
-                ! Fill both gaux(G) and gaux(-G) = gaux*(G)
-                !
-                DO n = 1, ngm
-                    !
-                    gaux(nl(n)) = gaux(nl(n)) + &
-                                  g(i, n) * &
-                                  CMPLX(-AIMAG(aux(nl(n))), REAL(aux(nl(n))), kind=DP)
-                    !
-                    gaux(nlm(n)) = CONJG(gaux(nl(n)))
-                END DO
-                !
-            ELSE
-                !
-                DO i = 1, 3
-                    aux = CMPLX(grad%of_r(i, :), kind=DP)
-                    !
-                    CALL env_fwfft('Rho', aux, dfft) ! bring a(i,r) to G-space, a(G)
-                    !
-                    !--------------------------------------------------------------------
-                    ! Multiply by iG to get the gradient in G-space
-                    !
-                    DO n = 1, ngm
-                        !
-                        gaux(nl(n)) = &
-                            gaux(nl(n)) + &
-                            g(i, n) * &
-                            CMPLX(-AIMAG(aux(nl(n))), REAL(aux(nl(n))), kind=DP)
-                        !
-                    END DO
-                    !
-                END DO
-                !
-            END IF
-            !
-            CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
-            !
-            div%of_r = tpi * REAL(gaux)
-            ! Add the factor 2\pi/a missing in the definition of G and sum
-            !
-        END ASSOCIATE
+        CALL calc_divergence_fft(this%cell%dfft, this%cell%g, grad%of_r, div%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE divergence_fft
@@ -419,38 +293,9 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: lapla
         !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, laux
-        !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (laux(nnr))
-            !
-            aux = CMPLX(f%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
-            !
-            !----------------------------------------------------------------------------
-            ! Compute the laplacian
-            !
-            laux = (0.0_DP, 0.0_DP)
-            !
-            laux(nl) = -this%cell%gg * aux(nl)
-            !
-            IF (dfft%lgamma) &
-                laux(dfft%nlm) = CMPLX(REAL(laux(nl)), -AIMAG(laux(nl)), kind=DP)
-            !
-            CALL env_invfft('Rho', laux, dfft) ! bring back to R-space, (\lapl a)(r)
-            !
-            lapla%of_r = tpi2 * REAL(laux) ! add the missing factor (2\pi)^2 in G
-            !
-        END ASSOCIATE
+        CALL calc_laplacian_fft(this%cell%dfft, this%cell%gg, f%of_r, lapla%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE laplacian_fft
@@ -473,72 +318,698 @@ CONTAINS
         TYPE(environ_gradient), INTENT(INOUT) :: grad
         TYPE(environ_hessian), INTENT(INOUT) :: hess
         !
-        INTEGER :: i, j
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, gaux, haux
+        !--------------------------------------------------------------------------------
+        !
+        CALL calc_hessian_fft(this%cell%dfft, this%cell%g, f%of_r, grad%of_r, &
+                              hess%of_r)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE hessian_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates grad = \grad a, the surface derivative dsurf of a (without
+    !! prefactor) and, if requested, lapla = laplacian(a), without returning the
+    !! hessian of a
+    !! input : f(:)      a real function on the real-space FFT grid
+    !! output: grad(3,:) \grad a, real, on the real-space FFT grid
+    !!         dsurf(:)  \sum_{j/=k} (g_j g_k h_jk - g_j g_j h_kk) / |g|^3
+    !!         lapl(:)   \nabla^2 a
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dsurface_fft(this, f, grad, dsurf, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_fft), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: f
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: grad
+        TYPE(environ_density), INTENT(INOUT) :: dsurf
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: lapl
         !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl, &
-                   nlm => this%cell%dfft%nlm, &
-                   g => this%cell%g)
+        IF (PRESENT(lapl)) THEN
+            !
+            CALL calc_dsurface_fft(this%cell%dfft, this%cell%g, this%cell%ir_end, &
+                                   f%of_r, grad%of_r, dsurf%of_r, lapl%of_r)
+            !
+        ELSE
+            !
+            CALL calc_dsurface_fft(this%cell%dfft, this%cell%g, this%cell%ir_end, &
+                                   f%of_r, grad%of_r, dsurf%of_r)
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dsurface_fft
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                                DERIVATIVE KERNELS
+    !
+    ! The kernels work on plain arrays, so that they can be offloaded with OpenACC
+    ! without mapping the Environ derived types to the device. The FFT descriptor and
+    ! its index arrays (nl, nlm) are placed on the device by the FFT library when they
+    ! are set. Inside host_data regions the generic FFT interfaces resolve to the
+    ! device drivers of the library; without OpenACC the directives are comments and
+    ! everything runs on the host.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Multiplies the Fourier components aux(G) of a function by filter(G). Only the
+    !! components at +G are changed: the derivative kernels read no others.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_filter_gvectors(dfft, filter, aux)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: filter(dfft%ngm)
+        !
+        COMPLEX(DP), INTENT(INOUT) :: aux(dfft%nnr)
+        !
+        INTEGER :: n, ngm
+        !
+        !--------------------------------------------------------------------------------
+        !
+        ngm = dfft%ngm
+        !
+        !$acc parallel loop present(dfft, dfft%nl, aux) copyin(filter)
+        DO n = 1, ngm
+            aux(dfft%nl(n)) = aux(dfft%nl(n)) * filter(n)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_filter_gvectors
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates ga = \grad a
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_gradient_fft(dfft, g, a, ga, filter)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
+        !
+        REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
+        !
+        INTEGER :: i, n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (aux(nnr), gaux(nnr))
+        !
+        !$acc data copyin(a, g) copyout(ga) create(aux, gaux)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            aux(n) = CMPLX(a(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(aux)
+        CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
+        !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
+        !
+        !--------------------------------------------------------------------------------
+        ! Multiply by (iG) to get (\grad_ipol a)(G)
+        !
+        DO i = 1, 3
+            !
+            CALL calc_ig_times(dfft, g, i, aux, gaux)
+            !
+            !$acc host_data use_device(gaux)
+            CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                ga(i, n) = tpi * REAL(gaux(n), kind=DP)
+                ! add the factor 2\pi/a missing in the definition of G
+            END DO
+            !
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (aux, gaux)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_gradient_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Fills gaux(G) = i G_ipol aux(G) on the FFT grid, with gaux(-G) = gaux*(G) when
+    !! the Gamma trick is in use. aux and gaux must be present on the device.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_ig_times(dfft, g, ipol, aux, gaux)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm)
+        INTEGER, INTENT(IN) :: ipol
+        COMPLEX(DP), INTENT(IN) :: aux(dfft%nnr)
+        !
+        COMPLEX(DP), INTENT(OUT) :: gaux(dfft%nnr)
+        !
+        INTEGER :: n, nnr, ngm
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        !$acc data present(g, aux, gaux)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            gaux(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        IF (dfft%lgamma) THEN
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+            DO n = 1, ngm
+                !
+                gaux(dfft%nl(n)) = g(ipol, n) * &
+                                   CMPLX(-AIMAG(aux(dfft%nl(n))), &
+                                         REAL(aux(dfft%nl(n)), kind=DP), kind=DP)
+                !
+                gaux(dfft%nlm(n)) = CONJG(gaux(dfft%nl(n)))
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop present(dfft, dfft%nl)
+            DO n = 1, ngm
+                !
+                gaux(dfft%nl(n)) = g(ipol, n) * &
+                                   CMPLX(-AIMAG(aux(dfft%nl(n))), &
+                                         REAL(aux(dfft%nl(n)), kind=DP), kind=DP)
+                !
+            END DO
+            !
+        END IF
+        !
+        !$acc end data
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_ig_times
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates da = \sum_i \grad_i a_i in R-space
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_divergence_fft(dfft, g, a, da)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: a(3, dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: da(dfft%nnr)
+        !
+        INTEGER :: i, n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
+        COMPLEX(DP) :: fp, fm, aux1, aux2
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (aux(nnr), gaux(nnr))
+        !
+        !$acc data copyin(a, g) copyout(da) create(aux, gaux)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            gaux(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        IF (dfft%lgamma) THEN
             !
             !----------------------------------------------------------------------------
+            ! Gamma tricks: perform 2 FFT's in a single shot
             !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (gaux(nnr))
-            ALLOCATE (haux(nnr))
+            ! x and y
             !
-            aux = CMPLX(f%of_r, kind=DP)
+            !$acc parallel loop
+            DO n = 1, nnr
+                aux(n) = CMPLX(a(1, n), a(2, n), kind=DP)
+            END DO
             !
-            CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
+            !$acc host_data use_device(aux)
+            CALL env_fwfft('Rho', aux, dfft) ! bring a(i,r) to G-space, a(G)
+            !$acc end host_data
             !
             !----------------------------------------------------------------------------
-            ! Multiply by (iG) to get (\grad_ipol a)(G)
+            ! Multiply by iG to get the gradient in G-space
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm) &
+            !$acc & private(fp, fm, aux1, aux2)
+            DO n = 1, ngm
+                fp = (aux(dfft%nl(n)) + aux(dfft%nlm(n))) * 0.5_DP
+                fm = (aux(dfft%nl(n)) - aux(dfft%nlm(n))) * 0.5_DP
+                aux1 = CMPLX(REAL(fp, kind=DP), AIMAG(fm), kind=DP)
+                aux2 = CMPLX(AIMAG(fp), -REAL(fm, kind=DP), kind=DP)
+                !
+                gaux(dfft%nl(n)) = CMPLX(0.0_DP, g(1, n), kind=DP) * aux1 + &
+                                   CMPLX(0.0_DP, g(2, n), kind=DP) * aux2
+                !
+            END DO
+            !
+            !----------------------------------------------------------------------------
+            ! z
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                aux(n) = CMPLX(a(3, n), 0.0_DP, kind=DP)
+            END DO
+            !
+            !$acc host_data use_device(aux)
+            CALL env_fwfft('Rho', aux, dfft) ! bring a(i, r) to G-space, a(G)
+            !$acc end host_data
+            !
+            !----------------------------------------------------------------------------
+            ! Multiply by iG to get the gradient in G-space
+            ! Fill both gaux(G) and gaux(-G) = gaux*(G)
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+            DO n = 1, ngm
+                !
+                gaux(dfft%nl(n)) = gaux(dfft%nl(n)) + &
+                                   g(3, n) * &
+                                   CMPLX(-AIMAG(aux(dfft%nl(n))), &
+                                         REAL(aux(dfft%nl(n)), kind=DP), kind=DP)
+                !
+                gaux(dfft%nlm(n)) = CONJG(gaux(dfft%nl(n)))
+            END DO
+            !
+        ELSE
             !
             DO i = 1, 3
-                gaux = (0.0_DP, 0.0_DP)
                 !
-                gaux(nl) = g(i, :) * CMPLX(-AIMAG(aux(nl)), REAL(aux(nl)), kind=DP)
+                !$acc parallel loop
+                DO n = 1, nnr
+                    aux(n) = CMPLX(a(i, n), 0.0_DP, kind=DP)
+                END DO
                 !
-                IF (dfft%lgamma) &
-                    gaux(nlm) = CMPLX(REAL(gaux(nl)), -AIMAG(gaux(nl)), kind=DP)
-                !
-                CALL env_invfft('Rho', gaux, dfft)
-                ! bring back to R-space, (\grad_ipol a)(r)
-                !
-                grad%of_r(i, :) = tpi * REAL(gaux)
-                ! add the factor 2\pi/a missing in the definition of G
+                !$acc host_data use_device(aux)
+                CALL env_fwfft('Rho', aux, dfft) ! bring a(i,r) to G-space, a(G)
+                !$acc end host_data
                 !
                 !------------------------------------------------------------------------
-                ! Compute the second derivatives
+                ! Multiply by iG to get the gradient in G-space
                 !
-                DO j = 1, i
-                    haux = (0.0_DP, 0.0_DP)
+                !$acc parallel loop present(dfft, dfft%nl)
+                DO n = 1, ngm
                     !
-                    haux(nl) = -g(i, :) * g(j, :) * &
-                               CMPLX(REAL(aux(nl)), AIMAG(aux(nl)), kind=DP)
-                    !
-                    IF (dfft%lgamma) &
-                        haux(nlm) = CMPLX(REAL(haux(nl)), -AIMAG(haux(nl)), kind=DP)
-                    !
-                    CALL env_invfft('Rho', haux, dfft)
-                    ! bring back to R-space (\grad_ipol a)(r)
-                    !
-                    hess%of_r(i, j, :) = tpi2 * REAL(haux)
-                    ! add the factor (2\pi)**2 missing in the definition of G
-                    !
-                    hess%of_r(j, i, :) = hess%of_r(i, j, :)
+                    gaux(dfft%nl(n)) = &
+                        gaux(dfft%nl(n)) + &
+                        g(i, n) * &
+                        CMPLX(-AIMAG(aux(dfft%nl(n))), &
+                              REAL(aux(dfft%nl(n)), kind=DP), kind=DP)
                     !
                 END DO
                 !
             END DO
             !
-        END ASSOCIATE
+        END IF
+        !
+        !$acc host_data use_device(gaux)
+        CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
+        !$acc end host_data
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            da(n) = tpi * REAL(gaux(n), kind=DP)
+            ! Add the factor 2\pi/a missing in the definition of G and sum
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (aux, gaux)
         !
         !--------------------------------------------------------------------------------
-    END SUBROUTINE hessian_fft
+    END SUBROUTINE calc_divergence_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates lapla = laplacian(a)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_laplacian_fft(dfft, gg, a, lapla, filter)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
+        !
+        REAL(DP), INTENT(OUT) :: lapla(dfft%nnr)
+        !
+        INTEGER :: n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: aux(:), laux(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (aux(nnr), laux(nnr))
+        !
+        !$acc data copyin(a, gg) copyout(lapla) create(aux, laux)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            aux(n) = CMPLX(a(n), 0.0_DP, kind=DP)
+            laux(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        !$acc host_data use_device(aux)
+        CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
+        !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
+        !
+        !--------------------------------------------------------------------------------
+        ! Compute the laplacian
+        !
+        IF (dfft%lgamma) THEN
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+            DO n = 1, ngm
+                laux(dfft%nl(n)) = -gg(n) * aux(dfft%nl(n))
+                laux(dfft%nlm(n)) = CONJG(laux(dfft%nl(n)))
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop present(dfft, dfft%nl)
+            DO n = 1, ngm
+                laux(dfft%nl(n)) = -gg(n) * aux(dfft%nl(n))
+            END DO
+            !
+        END IF
+        !
+        !$acc host_data use_device(laux)
+        CALL env_invfft('Rho', laux, dfft) ! bring back to R-space, (\lapl a)(r)
+        !$acc end host_data
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            lapla(n) = tpi2 * REAL(laux(n), kind=DP)
+            ! add the missing factor (2\pi)^2 in G
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (aux, laux)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_laplacian_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates ga = \grad a and ha = hessian(a)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_hessian_fft(dfft, g, a, ga, ha, filter)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
+        !
+        REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
+        REAL(DP), INTENT(OUT) :: ha(3, 3, dfft%nnr)
+        !
+        INTEGER :: i, j, n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (aux(nnr), gaux(nnr))
+        !
+        !$acc data copyin(a, g) copyout(ga, ha) create(aux, gaux)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            aux(n) = CMPLX(a(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(aux)
+        CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
+        !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
+        !
+        !--------------------------------------------------------------------------------
+        ! Multiply by (iG) to get (\grad_ipol a)(G)
+        !
+        DO i = 1, 3
+            !
+            CALL calc_ig_times(dfft, g, i, aux, gaux)
+            !
+            !$acc host_data use_device(gaux)
+            CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                ga(i, n) = tpi * REAL(gaux(n), kind=DP)
+                ! add the factor 2\pi/a missing in the definition of G
+            END DO
+            !
+            !----------------------------------------------------------------------------
+            ! Compute the second derivatives
+            !
+            DO j = 1, i
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    gaux(n) = (0.0_DP, 0.0_DP)
+                END DO
+                !
+                IF (dfft%lgamma) THEN
+                    !
+                    !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+                    DO n = 1, ngm
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        gaux(dfft%nlm(n)) = CONJG(gaux(dfft%nl(n)))
+                    END DO
+                    !
+                ELSE
+                    !
+                    !$acc parallel loop present(dfft, dfft%nl)
+                    DO n = 1, ngm
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                    END DO
+                    !
+                END IF
+                !
+                !$acc host_data use_device(gaux)
+                CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space
+                !$acc end host_data
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    ha(i, j, n) = tpi2 * REAL(gaux(n), kind=DP)
+                    ! add the factor (2\pi)**2 missing in the definition of G
+                    !
+                    ha(j, i, n) = ha(i, j, n)
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (aux, gaux)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_hessian_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates ga = \grad a, the surface derivative of a (without prefactor) on
+    !! the first ir_end points and, if present, lapla = laplacian(a).
+    !!
+    !! The six independent components of the hessian are kept in a work array (on
+    !! the device with OpenACC) instead of being returned, so that the caller does
+    !! not need a hessian on the host.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_dsurface_fft(dfft, g, ir_end, a, ga, dsurf, lapla, filter)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        INTEGER, INTENT(IN) :: ir_end
+        REAL(DP), INTENT(IN) :: a(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(IN) :: filter(dfft%ngm) ! factors applied to a(G)
+        !
+        REAL(DP), INTENT(OUT) :: ga(3, dfft%nnr)
+        REAL(DP), INTENT(INOUT) :: dsurf(dfft%nnr)
+        REAL(DP), OPTIONAL, INTENT(OUT) :: lapla(dfft%nnr)
+        !
+        REAL(DP), PARAMETER :: toldsurface = 1.D-50
+        !
+        INTEGER :: i, j, k, n, nnr, ngm
+        REAL(DP) :: g1, g2, g3, gmod, d
+        COMPLEX(DP), ALLOCATABLE :: aux(:), gaux(:)
+        REAL(DP), ALLOCATABLE :: hess(:, :)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (aux(nnr), gaux(nnr))
+        ALLOCATE (hess(6, nnr)) ! (1,1), (2,1), (2,2), (3,1), (3,2), (3,3)
+        !
+        !$acc data copyin(a, g) copyout(ga) copy(dsurf) create(aux, gaux, hess)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            aux(n) = CMPLX(a(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(aux)
+        CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
+        !$acc end host_data
+        !
+        IF (PRESENT(filter)) CALL calc_filter_gvectors(dfft, filter, aux)
+        !
+        !--------------------------------------------------------------------------------
+        ! Gradient and second derivatives, as in calc_hessian_fft
+        !
+        k = 0
+        !
+        DO i = 1, 3
+            !
+            CALL calc_ig_times(dfft, g, i, aux, gaux)
+            !
+            !$acc host_data use_device(gaux)
+            CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                ga(i, n) = tpi * REAL(gaux(n), kind=DP)
+                ! add the factor 2\pi/a missing in the definition of G
+            END DO
+            !
+            DO j = 1, i
+                k = k + 1
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    gaux(n) = (0.0_DP, 0.0_DP)
+                END DO
+                !
+                IF (dfft%lgamma) THEN
+                    !
+                    !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+                    DO n = 1, ngm
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                        gaux(dfft%nlm(n)) = CONJG(gaux(dfft%nl(n)))
+                    END DO
+                    !
+                ELSE
+                    !
+                    !$acc parallel loop present(dfft, dfft%nl)
+                    DO n = 1, ngm
+                        gaux(dfft%nl(n)) = -g(i, n) * g(j, n) * aux(dfft%nl(n))
+                    END DO
+                    !
+                END IF
+                !
+                !$acc host_data use_device(gaux)
+                CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space
+                !$acc end host_data
+                !
+                !$acc parallel loop
+                DO n = 1, nnr
+                    hess(k, n) = tpi2 * REAL(gaux(n), kind=DP)
+                    ! add the factor (2\pi)**2 missing in the definition of G
+                END DO
+                !
+            END DO
+            !
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Laplacian as the trace of the hessian
+        !
+        IF (PRESENT(lapla)) THEN
+            !
+            !$acc parallel loop copyout(lapla)
+            DO n = 1, nnr
+                lapla(n) = hess(1, n) + hess(3, n) + hess(6, n)
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Surface derivative, summed in the order of calc_dsurface_no_pre
+        !
+        !$acc parallel loop private(g1, g2, g3, gmod, d)
+        DO n = 1, ir_end
+            g1 = ga(1, n)
+            g2 = ga(2, n)
+            g3 = ga(3, n)
+            gmod = g1**2 + g2**2 + g3**2
+            !
+            IF (gmod < toldsurface) THEN
+                dsurf(n) = 0.D0
+            ELSE
+                d = 0.D0
+                d = d + g1 * g2 * hess(2, n) - g1 * g1 * hess(3, n)
+                d = d + g1 * g3 * hess(4, n) - g1 * g1 * hess(6, n)
+                d = d + g2 * g1 * hess(2, n) - g2 * g2 * hess(1, n)
+                d = d + g2 * g3 * hess(5, n) - g2 * g2 * hess(6, n)
+                d = d + g3 * g1 * hess(4, n) - g3 * g3 * hess(1, n)
+                d = d + g3 * g2 * hess(5, n) - g3 * g3 * hess(3, n)
+                dsurf(n) = d / gmod / SQRT(gmod)
+            END IF
+            !
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (aux, gaux, hess)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_dsurface_fft
     !------------------------------------------------------------------------------------
     !>
     !!
@@ -553,49 +1024,10 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: f_out
         !
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
-        !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring fa and fb to reciprocal space
-            !
-            ALLOCATE (auxr(nnr))
-            auxr = CMPLX(f1%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            ALLOCATE (auxg(nnr))
-            auxg = 0.D0
-            !
-            auxg(nl) = auxr(nl)
-            !
-            auxr = CMPLX(f2%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            !----------------------------------------------------------------------------
-            ! Multiply fa(g)*fb(g)
-            !
-            auxg(nl) = auxg(nl) * auxr(nl)
-            !
-            DEALLOCATE (auxr)
-            !
-            IF (dfft%lgamma) &
-                auxg(dfft%nlm) = CMPLX(REAL(auxg(nl)), -AIMAG(auxg(nl)), kind=DP)
-            !
-            !----------------------------------------------------------------------------
-            ! Brings convolution back to real space
-            !
-            CALL env_invfft('Rho', auxg, dfft)
-            !
-            f_out%of_r = REAL(auxg) * this%cell%omega
-            !
-        END ASSOCIATE
+        CALL calc_convolution_fft(this%cell%dfft, this%cell%omega, f1%of_r, f2%of_r, &
+                                  f_out%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_convolution_density
@@ -784,49 +1216,10 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: v
         !
-        INTEGER :: i
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg
-        !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nl => this%cell%dfft%nl, &
-                   ngm => this%cell%dfft%ngm)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring rho to G space
-            !
-            ALLOCATE (auxr(dfft%nnr))
-            auxr = CMPLX(rho%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            ALLOCATE (auxg(ngm))
-            auxg = auxr(nl)
-            !
-            auxr(:) = CMPLX(0.D0, 0.D0, kind=DP)
-            !
-            auxr(nl(1)) = auxg(1) * this%correction(1) * pi ! G = 0 term
-            !
-!$omp parallel do
-            DO i = this%cell%gstart, ngm
-                auxr(nl(i)) = auxg(i) * (1.D0 / this%cell%gg(i) + this%correction(i) * pi)
-            END DO
-!$omp end parallel do
-            !
-            auxr = auxr * e2 / pi
-            !
-            IF (dfft%lgamma) &
-                auxr(dfft%nlm) = CMPLX(REAL(auxr(nl)), -AIMAG(auxr(nl)), kind=DP)
-            !
-            !----------------------------------------------------------------------------
-            ! Transform hartree potential to real space
-            !
-            CALL env_invfft('Rho', auxr, dfft)
-            !
-            v%of_r = DBLE(auxr)
-            !
-        END ASSOCIATE
+        CALL calc_poisson_fft(this%cell%dfft, this%cell%gg, this%correction, &
+                              this%cell%gstart, rho%of_r, v%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE poisson_fft
@@ -849,66 +1242,376 @@ CONTAINS
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad_v
         !
-        INTEGER :: i, j
-        REAL(DP) :: fac
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: auxr, auxg, vaux
-        !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nl => this%cell%dfft%nl, &
-                   ngm => this%cell%dfft%ngm)
-            !
-            !----------------------------------------------------------------------------
-            ! Bring rho to G space
-            !
-            ALLOCATE (auxr(dfft%nnr))
-            auxr = CMPLX(rho%of_r, KIND=DP)
-            !
-            CALL env_fwfft('Rho', auxr, dfft)
-            !
-            ALLOCATE (auxg(ngm))
-            auxg = auxr(nl)
-            !
-            !----------------------------------------------------------------------------
-            ! Compute gradient of potential in G space one direction at a time
-            !
-            DO i = 1, 3
-                auxr(:) = CMPLX(0.0_DP, 0.0_DP)
-                !
-!$omp parallel do private(fac)
-                DO j = this%cell%gstart, ngm
-                    !
-                    auxr(nl(j)) = &
-                        this%cell%g(i, j) * &
-                        (1.D0 / this%cell%gg(j) + this%correction(j) * pi) * &
-                        CMPLX(-AIMAG(auxg(j)), REAL(auxg(j)), kind=DP)
-                    !
-                END DO
-!$omp end parallel do
-                !
-                auxr = auxr * 2.D0 * e2
-                ! add the factor 2*e2 coming from the missing prefactor of
-                ! V = e2 * 4pi divided by the 2pi factor missing in G
-                !
-                !------------------------------------------------------------------------
-                ! Assuming GAMMA ONLY
-                !
-                IF (dfft%lgamma) &
-                    auxr(dfft%nlm) = CMPLX(REAL(auxr(nl)), -AIMAG(auxr(nl)), kind=DP)
-                !
-                !------------------------------------------------------------------------
-                ! Bring back to R-space, (\grad_ipol a)(r)
-                !
-                CALL env_invfft('Rho', auxr, dfft)
-                !
-                grad_v%of_r(i, :) = REAL(auxr)
-            END DO
-            !
-        END ASSOCIATE
+        CALL calc_grad_poisson_fft(this%cell%dfft, this%cell%g, this%cell%gg, &
+                                   this%correction, this%cell%gstart, rho%of_r, &
+                                   grad_v%of_r)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE grad_poisson_fft
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !
+    !                        CONVOLUTION AND ELECTROSTATIC KERNELS
+    !
+    ! Plain-array kernels, offloaded with OpenACC like the derivative kernels above.
+    ! The callers may pass the same array as input and output (e.g. a convolution or a
+    ! Poisson solution in place), so the input is mapped to the device only while it
+    ! is loaded into the work array and the output only while it is stored.
+    !
+    !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates the convolution of two real functions, fout = omega * (f1 * f2)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_convolution_fft(dfft, omega, f1, f2, fout)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: omega
+        REAL(DP), INTENT(IN) :: f1(dfft%nnr), f2(dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: fout(dfft%nnr)
+        !
+        INTEGER :: n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(nnr))
+        !
+        !$acc data create(auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring f1 and f2 to reciprocal space
+        !
+        !$acc parallel loop copyin(f1, f2)
+        DO n = 1, nnr
+            auxg(n) = CMPLX(f1(n), 0.0_DP, kind=DP)
+            auxr(n) = CMPLX(f2(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxg, auxr)
+        CALL env_fwfft('Rho', auxg, dfft)
+        !
+        CALL env_fwfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !--------------------------------------------------------------------------------
+        ! Multiply f1(g)*f2(g) on the G-vectors, leaving the rest of the grid at zero.
+        ! auxg holds f1(G) on entry and the product in auxr on exit.
+        !
+        IF (dfft%lgamma) THEN
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+            DO n = 1, ngm
+                auxr(dfft%nl(n)) = auxg(dfft%nl(n)) * auxr(dfft%nl(n))
+                auxr(dfft%nlm(n)) = CONJG(auxr(dfft%nl(n)))
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop present(dfft, dfft%nl)
+            DO n = 1, ngm
+                auxr(dfft%nl(n)) = auxg(dfft%nl(n)) * auxr(dfft%nl(n))
+            END DO
+            !
+        END IF
+        !
+        CALL calc_keep_gvectors(dfft, auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Brings convolution back to real space
+        !
+        !$acc host_data use_device(auxg)
+        CALL env_invfft('Rho', auxg, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop copyout(fout)
+        DO n = 1, nnr
+            fout(n) = REAL(auxg(n), kind=DP) * omega
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_convolution_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Copies the G-vector components of a (and, with the Gamma trick, of -G) into b
+    !! and sets the rest of the FFT grid of b to zero. a and b must be on the device.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_keep_gvectors(dfft, a, b)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        COMPLEX(DP), INTENT(IN) :: a(dfft%nnr)
+        !
+        COMPLEX(DP), INTENT(OUT) :: b(dfft%nnr)
+        !
+        INTEGER :: n, nnr, ngm
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        !$acc data present(a, b)
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            b(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        IF (dfft%lgamma) THEN
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+            DO n = 1, ngm
+                b(dfft%nl(n)) = a(dfft%nl(n))
+                b(dfft%nlm(n)) = a(dfft%nlm(n))
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop present(dfft, dfft%nl)
+            DO n = 1, ngm
+                b(dfft%nl(n)) = a(dfft%nl(n))
+            END DO
+            !
+        END IF
+        !
+        !$acc end data
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_keep_gvectors
+    !------------------------------------------------------------------------------------
+    !>
+    !! Solves the Poisson equation \nabla^2 v(r) = - 4 \pi \rho(r) in reciprocal space,
+    !! with an optional correction to the kernel (e.g. Martyna-Tuckerman)
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_poisson_fft(dfft, gg, correction, gstart, rho, v)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: correction(dfft%ngm)
+        INTEGER, INTENT(IN) :: gstart ! index of the first G-vector with G /= 0
+        REAL(DP), INTENT(IN) :: rho(dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: v(dfft%nnr)
+        !
+        INTEGER :: n, nnr, ngm
+        REAL(DP) :: fac
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(ngm))
+        !
+        !$acc data copyin(gg, correction) create(auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring rho to G space
+        !
+        !$acc parallel loop copyin(rho)
+        DO n = 1, nnr
+            auxr(n) = CMPLX(rho(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_fwfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop present(dfft, dfft%nl)
+        DO n = 1, ngm
+            auxg(n) = auxr(dfft%nl(n))
+        END DO
+        !
+        !$acc parallel loop
+        DO n = 1, nnr
+            auxr(n) = (0.0_DP, 0.0_DP)
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+        ! Multiply by the Coulomb kernel; the G = 0 term only has the correction
+        !
+        IF (dfft%lgamma) THEN
+            !
+            !$acc parallel loop present(dfft, dfft%nl, dfft%nlm) private(fac)
+            DO n = 1, ngm
+                !
+                IF (n >= gstart) THEN
+                    fac = 1.D0 / gg(n) + correction(n) * pi
+                ELSE
+                    fac = correction(n) * pi
+                END IF
+                !
+                auxr(dfft%nl(n)) = auxg(n) * fac * e2 / pi
+                auxr(dfft%nlm(n)) = CONJG(auxr(dfft%nl(n)))
+            END DO
+            !
+        ELSE
+            !
+            !$acc parallel loop present(dfft, dfft%nl) private(fac)
+            DO n = 1, ngm
+                !
+                IF (n >= gstart) THEN
+                    fac = 1.D0 / gg(n) + correction(n) * pi
+                ELSE
+                    fac = correction(n) * pi
+                END IF
+                !
+                auxr(dfft%nl(n)) = auxg(n) * fac * e2 / pi
+            END DO
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+        ! Transform hartree potential to real space
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_invfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop copyout(v)
+        DO n = 1, nnr
+            v(n) = REAL(auxr(n), kind=DP)
+        END DO
+        !
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_poisson_fft
+    !------------------------------------------------------------------------------------
+    !>
+    !! Calculates the gradient of the solution of the Poisson equation
+    !! \nabla^2 v(r) = - 4 \pi \rho(r) in reciprocal space
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_grad_poisson_fft(dfft, g, gg, correction, gstart, rho, gv)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        TYPE(env_fft_type_descriptor), INTENT(IN) :: dfft
+        REAL(DP), INTENT(IN) :: g(3, dfft%ngm) ! G-vectors, in 2\pi/a units
+        REAL(DP), INTENT(IN) :: gg(dfft%ngm) ! G^2, in (2\pi/a)^2 units
+        REAL(DP), INTENT(IN) :: correction(dfft%ngm)
+        INTEGER, INTENT(IN) :: gstart ! index of the first G-vector with G /= 0
+        REAL(DP), INTENT(IN) :: rho(dfft%nnr)
+        !
+        REAL(DP), INTENT(OUT) :: gv(3, dfft%nnr)
+        !
+        INTEGER :: i, n, nnr, ngm
+        COMPLEX(DP), ALLOCATABLE :: auxr(:), auxg(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        nnr = dfft%nnr
+        ngm = dfft%ngm
+        !
+        ALLOCATE (auxr(nnr), auxg(ngm))
+        !
+        !$acc data copyin(g, gg, correction) create(auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+        ! Bring rho to G space
+        !
+        !$acc parallel loop copyin(rho)
+        DO n = 1, nnr
+            auxr(n) = CMPLX(rho(n), 0.0_DP, kind=DP)
+        END DO
+        !
+        !$acc host_data use_device(auxr)
+        CALL env_fwfft('Rho', auxr, dfft)
+        !$acc end host_data
+        !
+        !$acc parallel loop present(dfft, dfft%nl)
+        DO n = 1, ngm
+            auxg(n) = auxr(dfft%nl(n))
+        END DO
+        !
+        !$acc data copyout(gv)
+        !
+        !--------------------------------------------------------------------------------
+        ! Compute gradient of potential in G space one direction at a time.
+        ! The factor 2*e2 comes from the missing prefactor of V = e2 * 4pi divided by
+        ! the 2pi factor missing in G
+        !
+        DO i = 1, 3
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                auxr(n) = (0.0_DP, 0.0_DP)
+            END DO
+            !
+            IF (dfft%lgamma) THEN
+                !
+                !$acc parallel loop present(dfft, dfft%nl, dfft%nlm)
+                DO n = gstart, ngm
+                    !
+                    auxr(dfft%nl(n)) = &
+                        g(i, n) * (1.D0 / gg(n) + correction(n) * pi) * &
+                        CMPLX(-AIMAG(auxg(n)), REAL(auxg(n), kind=DP), kind=DP) * 2.D0 * e2
+                    !
+                    auxr(dfft%nlm(n)) = CONJG(auxr(dfft%nl(n)))
+                END DO
+                !
+            ELSE
+                !
+                !$acc parallel loop present(dfft, dfft%nl)
+                DO n = gstart, ngm
+                    !
+                    auxr(dfft%nl(n)) = &
+                        g(i, n) * (1.D0 / gg(n) + correction(n) * pi) * &
+                        CMPLX(-AIMAG(auxg(n)), REAL(auxg(n), kind=DP), kind=DP) * 2.D0 * e2
+                    !
+                END DO
+                !
+            END IF
+            !
+            !----------------------------------------------------------------------------
+            ! Bring back to R-space, (\grad_ipol a)(r)
+            !
+            !$acc host_data use_device(auxr)
+            CALL env_invfft('Rho', auxr, dfft)
+            !$acc end host_data
+            !
+            !$acc parallel loop
+            DO n = 1, nnr
+                gv(i, n) = REAL(auxr(n), kind=DP)
+            END DO
+            !
+        END DO
+        !
+        !$acc end data
+        !
+        !$acc end data
+        !
+        DEALLOCATE (auxr, auxg)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_grad_poisson_fft
     !------------------------------------------------------------------------------------
     !>
     !! Compute the force in G-space using a Gaussian-smeared ion description

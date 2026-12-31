@@ -41,9 +41,11 @@ MODULE class_core_fft_lowpass
         PROCEDURE :: gradient => gradient_fft_lowpass
         PROCEDURE :: laplacian => laplacian_fft_lowpass
         PROCEDURE :: hessian => hessian_fft_lowpass
+        PROCEDURE :: dsurface => dsurface_fft_lowpass
         !
         PROCEDURE :: force => force_fft_lowpass
         !
+        PROCEDURE, PRIVATE :: set_filter
         PROCEDURE, PRIVATE :: filter_lowpass
         !
         !--------------------------------------------------------------------------------
@@ -75,54 +77,13 @@ CONTAINS
         !
         TYPE(environ_gradient), INTENT(INOUT) :: grad
         !
-        INTEGER :: i
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, gaux
+        REAL(DP), ALLOCATABLE :: filter(:)
         !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (gaux(nnr))
-            !
-            aux = CMPLX(f%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
-            !
-            !----------------------------------------------------------------------------
-            ! Apply low-pass filter
-            !
-            DO i = 1, this%cell%dfft%ngm
-                aux(nl(i)) = aux(nl(i)) * this%filter_lowpass(this%cell%gg(i))
-            ENDDO
-            !
-            !----------------------------------------------------------------------------
-            ! Multiply by (iG) to get (\grad_ipol a)(G)
-            !
-            DO i = 1, 3
-                gaux = (0.0_DP, 0.0_DP)
-                !
-                gaux(nl) = this%cell%g(i, :) * &
-                           CMPLX(-AIMAG(aux(nl)), REAL(aux(nl)), kind=DP)
-                !
-                IF (dfft%lgamma) &
-                    gaux(dfft%nlm) = CMPLX(REAL(gaux(nl)), -AIMAG(gaux(nl)), kind=DP)
-                !
-                CALL env_invfft('Rho', gaux, dfft) ! bring back to R-space, (\grad_ipol a)(r)
-                !
-                grad%of_r(i, :) = tpi * DBLE(gaux)
-                ! add the factor 2\pi/a missing in the definition of G
-                !
-            END DO
-            !
-            DEALLOCATE(aux)
-            DEALLOCATE(gaux)
-            !
-        END ASSOCIATE
+        CALL this%set_filter(filter)
+        !
+        CALL calc_gradient_fft(this%cell%dfft, this%cell%g, f%of_r, grad%of_r, filter)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE gradient_fft_lowpass
@@ -143,46 +104,13 @@ CONTAINS
         !
         TYPE(environ_density), INTENT(INOUT) :: lapla
         !
-        INTEGER :: i
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, laux
+        REAL(DP), ALLOCATABLE :: filter(:)
         !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (laux(nnr))
-            !
-            aux = CMPLX(f%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
-            !
-            !----------------------------------------------------------------------------
-            ! Apply low-pass filter
-            !
-            DO i = 1, this%cell%dfft%ngm
-                aux(nl(i)) = aux(nl(i)) * this%filter_lowpass(this%cell%gg(i))
-            ENDDO
-            !
-            !----------------------------------------------------------------------------
-            ! Compute the laplacian
-            !
-            laux = (0.0_DP, 0.0_DP)
-            !
-            laux(nl) = -this%cell%gg * aux(nl)
-            !
-            IF (dfft%lgamma) &
-                laux(dfft%nlm) = CMPLX(REAL(laux(nl)), -AIMAG(laux(nl)), kind=DP)
-            !
-            CALL env_invfft('Rho', laux, dfft) ! bring back to R-space, (\lapl a)(r)
-            !
-            lapla%of_r = tpi2 * REAL(laux) ! add the missing factor (2\pi)^2 in G
-            !
-        END ASSOCIATE
+        CALL this%set_filter(filter)
+        !
+        CALL calc_laplacian_fft(this%cell%dfft, this%cell%gg, f%of_r, lapla%of_r, filter)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE laplacian_fft_lowpass
@@ -205,79 +133,54 @@ CONTAINS
         TYPE(environ_gradient), INTENT(INOUT) :: grad
         TYPE(environ_hessian), INTENT(INOUT) :: hess
         !
-        INTEGER :: i, j
-        COMPLEX(DP), DIMENSION(:), ALLOCATABLE :: aux, gaux, haux
+        REAL(DP), ALLOCATABLE :: filter(:)
         !
         !--------------------------------------------------------------------------------
         !
-        ASSOCIATE (dfft => this%cell%dfft, &
-                   nnr => this%cell%dfft%nnr, &
-                   nl => this%cell%dfft%nl, &
-                   nlm => this%cell%dfft%nlm, &
-                   g => this%cell%g)
-            !
-            !----------------------------------------------------------------------------
-            !
-            ALLOCATE (aux(nnr))
-            ALLOCATE (gaux(nnr))
-            ALLOCATE (haux(nnr))
-            !
-            aux = CMPLX(f%of_r, kind=DP)
-            !
-            CALL env_fwfft('Rho', aux, dfft) ! bring a(r) to G-space, a(G)
-            !
-            !----------------------------------------------------------------------------
-            ! Apply low-pass filter
-            !
-            DO i = 1, this%cell%dfft%ngm
-                aux(nl(i)) = aux(nl(i)) * this%filter_lowpass(this%cell%gg(i))
-            ENDDO
-            !
-            !----------------------------------------------------------------------------
-            ! Multiply by (iG) to get (\grad_ipol a)(G)
-            !
-            DO i = 1, 3
-                gaux = (0.0_DP, 0.0_DP)
-                !
-                gaux(nl) = g(i, :) * CMPLX(-AIMAG(aux(nl)), REAL(aux(nl)), kind=DP)
-                !
-                IF (dfft%lgamma) &
-                    gaux(nlm) = CMPLX(REAL(gaux(nl)), -AIMAG(gaux(nl)), kind=DP)
-                !
-                CALL env_invfft('Rho', gaux, dfft)
-                ! bring back to R-space, (\grad_ipol a)(r)
-                !
-                grad%of_r(i, :) = tpi * REAL(gaux)
-                ! add the factor 2\pi/a missing in the definition of G
-                !
-                !------------------------------------------------------------------------
-                ! Compute the second derivatives
-                !
-                DO j = 1, i
-                    haux = (0.0_DP, 0.0_DP)
-                    !
-                    haux(nl) = -g(i, :) * g(j, :) * &
-                               CMPLX(REAL(aux(nl)), AIMAG(aux(nl)), kind=DP)
-                    !
-                    IF (dfft%lgamma) &
-                        haux(nlm) = CMPLX(REAL(haux(nl)), -AIMAG(haux(nl)), kind=DP)
-                    !
-                    CALL env_invfft('Rho', haux, dfft)
-                    ! bring back to R-space (\grad_ipol a)(r)
-                    !
-                    hess%of_r(i, j, :) = tpi2 * REAL(haux)
-                    ! add the factor (2\pi)**2 missing in the definition of G
-                    !
-                    hess%of_r(j, i, :) = hess%of_r(i, j, :)
-                    !
-                END DO
-                !
-            END DO
-            !
-        END ASSOCIATE
+        CALL this%set_filter(filter)
+        !
+        CALL calc_hessian_fft(this%cell%dfft, this%cell%g, f%of_r, grad%of_r, hess%of_r, &
+                              filter)
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE hessian_fft_lowpass
+    !------------------------------------------------------------------------------------
+    !>
+    !! Gradient, surface derivative and, optionally, laplacian of a filtered function
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE dsurface_fft_lowpass(this, f, grad, dsurf, lapl)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_fft_lowpass), INTENT(IN) :: this
+        TYPE(environ_density), INTENT(IN) :: f
+        !
+        TYPE(environ_gradient), INTENT(INOUT) :: grad
+        TYPE(environ_density), INTENT(INOUT) :: dsurf
+        TYPE(environ_density), OPTIONAL, INTENT(INOUT) :: lapl
+        !
+        REAL(DP), ALLOCATABLE :: filter(:)
+        !
+        !--------------------------------------------------------------------------------
+        !
+        CALL this%set_filter(filter)
+        !
+        IF (PRESENT(lapl)) THEN
+            !
+            CALL calc_dsurface_fft(this%cell%dfft, this%cell%g, this%cell%ir_end, &
+                                   f%of_r, grad%of_r, dsurf%of_r, lapl%of_r, filter)
+            !
+        ELSE
+            !
+            CALL calc_dsurface_fft(this%cell%dfft, this%cell%g, this%cell%ir_end, &
+                                   f%of_r, grad%of_r, dsurf%of_r, filter=filter)
+            !
+        END IF
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE dsurface_fft_lowpass
     !------------------------------------------------------------------------------------
     !>
     !! Compute the force in G-space using a Gaussian-smeared ion description
@@ -405,6 +308,32 @@ CONTAINS
     !                               PRIVATE HELPER METHODS
     !
     !------------------------------------------------------------------------------------
+    !------------------------------------------------------------------------------------
+    !>
+    !! Values of the low-pass filter on the G-vectors of this process
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE set_filter(this, filter)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        CLASS(core_fft_lowpass), INTENT(IN) :: this
+        !
+        REAL(DP), ALLOCATABLE, INTENT(OUT) :: filter(:)
+        !
+        INTEGER :: i
+        !
+        !--------------------------------------------------------------------------------
+        !
+        ALLOCATE (filter(this%cell%dfft%ngm))
+        !
+        DO i = 1, this%cell%dfft%ngm
+            filter(i) = this%filter_lowpass(this%cell%gg(i))
+        END DO
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE set_filter
     !------------------------------------------------------------------------------------
     !>
     !!

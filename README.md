@@ -104,7 +104,7 @@
 
 Alternatively, Environ can be compiled as part of the QE cmake build, without a
 separate Environ configure step. This builds the Environ libraries used by QE, not
-the standalone programs in `programs/`. QE 7.6 does not implement this option yet and
+the standalone programs in `programs/`, and is the only build with GPU support. QE 7.6 does not implement this option yet and
 needs a small patch to `external/environ.cmake`, provided with Environ:
 
 1. from the QE root, apply the patch with
