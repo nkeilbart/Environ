@@ -47,6 +47,8 @@ MODULE class_calculator
     USE class_boundary_electronic
     USE class_boundary_ionic
     !
+    USE environ_mixing, ONLY: screen_density_change
+    !
     USE env_write_cube
     !
     !------------------------------------------------------------------------------------
@@ -64,6 +66,8 @@ MODULE class_calculator
         !
         TYPE(environ_main), POINTER :: main => NULL()
         !
+        LOGICAL :: updating = .FALSE. ! the last potential was computed, not kept
+        !
         !--------------------------------------------------------------------------------
     CONTAINS
         !--------------------------------------------------------------------------------
@@ -73,6 +77,7 @@ MODULE class_calculator
         PROCEDURE :: denergy => calc_deenviron
         PROCEDURE :: potential => calc_venviron
         PROCEDURE :: dpotential => calc_dvenviron
+        PROCEDURE :: screen_drho => calc_screened_drho
         !
         !--------------------------------------------------------------------------------
     END TYPE environ_calculator
@@ -112,6 +117,8 @@ CONTAINS
         !--------------------------------------------------------------------------------
         !
         CALL env_start_clock('env_calc_v')
+        !
+        this%updating = update
         !
         main => this%main
         setup => main%setup
@@ -923,6 +930,77 @@ CONTAINS
         !
         !--------------------------------------------------------------------------------
     END SUBROUTINE calc_deenviron
+    !------------------------------------------------------------------------------------
+    !>
+    !! Screens the change of the density proposed by the mixing of the calling program,
+    !! on its real-space grid (see environ_mixing). The density and the dielectric are
+    !! those of the last update of the electrons. If applied is false, drho has not
+    !! been changed and the calling program should use its own screening.
+    !!
+    !------------------------------------------------------------------------------------
+    SUBROUTINE calc_screened_drho(this, nnr, drho, applied)
+        !--------------------------------------------------------------------------------
+        !
+        IMPLICIT NONE
+        !
+        INTEGER, INTENT(IN) :: nnr
+        !
+        CLASS(environ_calculator), TARGET, INTENT(INOUT) :: this
+        REAL(DP), INTENT(INOUT) :: drho(nnr)
+        LOGICAL, INTENT(OUT) :: applied
+        !
+        INTEGER :: niter
+        REAL(DP) :: error
+        REAL(DP), ALLOCATABLE :: aux(:)
+        !
+        TYPE(environ_main), POINTER :: main
+        TYPE(environ_setup), POINTER :: setup
+        !
+        CHARACTER(LEN=80) :: routine = 'calc_screened_drho'
+        !
+        !--------------------------------------------------------------------------------
+        !
+        main => this%main
+        setup => main%setup
+        !
+        applied = .FALSE.
+        !
+        IF (.NOT. (setup%lmixing .AND. this%updating)) RETURN
+        !
+        CALL env_start_clock('env_mixing')
+        !
+        IF (nnr /= setup%system_cell%nnr) &
+            CALL io%error(routine, "Inconsistent size of the density", 1)
+        !
+        ASSOCIATE (cell => setup%environment_cell, &
+                   rho => main%environment_electrons%density%of_r, &
+                   eps => main%static%epsilon%of_r)
+            ! current on the device or on the host, wherever the solver finds it
+            !
+            IF (setup%ldoublecell) THEN
+                ALLOCATE (aux(cell%nnr))
+                !
+                CALL setup%mapping%to_large(nnr, cell%nnr, drho, aux)
+                !
+                CALL screen_density_change(cell, rho, eps, aux, niter, error, applied)
+                !
+                IF (applied) CALL setup%mapping%to_small(cell%nnr, nnr, aux, drho)
+                !
+                DEALLOCATE (aux)
+            ELSE
+                CALL screen_density_change(cell, rho, eps, drho, niter, error, applied)
+            END IF
+            !
+        END ASSOCIATE
+        !
+        IF (io%lnode .AND. io%verbosity >= 1) WRITE (io%debug_unit, 1000) niter, error
+        !
+        CALL env_stop_clock('env_mixing')
+        !
+1000    FORMAT(" Screening of the density change: ", I4, " iterations, residual ", E10.2)
+        !
+        !--------------------------------------------------------------------------------
+    END SUBROUTINE calc_screened_drho
     !------------------------------------------------------------------------------------
     !
     !------------------------------------------------------------------------------------

@@ -118,6 +118,11 @@ needs a small patch to `external/environ.cmake`, provided with Environ:
      selected for QE) instead of its bundled copies, which `./configure` and `make`
      still use
 
+Optional: `install/qe-patches/qe-7.6-environ-mixing.patch`, applied in the same way,
+lets Environ screen the density mixing of `pw.x` (`env_mixing = .true.` in `environ.in`
+together with `mixing_mode = 'local-TF'`). It is meant for metallic slabs in a solvent; for
+molecules the SCF can become erratic, and `mixing_mode = 'plain'` is the safer choice.
+
 If using cmake, modify the ESPRESSO_ROOT variable in the following files to reflect the build dir:
 
 - Environ/tests/environment

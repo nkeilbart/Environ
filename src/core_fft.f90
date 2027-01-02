@@ -57,8 +57,8 @@ MODULE class_core_fft
     PRIVATE
     !
     PUBLIC :: calc_gradient_fft, calc_laplacian_fft, calc_hessian_fft, calc_dsurface_fft, &
-              calc_force_ions_fft
-    ! kernels, also used by core_fft_lowpass
+              calc_force_ions_fft, calc_poisson_fft
+    ! kernels, also used by core_fft_lowpass and environ_mixing
     !
     !------------------------------------------------------------------------------------
     !>

@@ -63,6 +63,7 @@ calculator.o : density.o
 calculator.o : gradient.o
 calculator.o : io.o
 calculator.o : main.o
+calculator.o : mixing.o
 calculator.o : setup.o
 cell.o : ../FFTXlib/fft_ggen.o
 cell.o : ../FFTXlib/fft_types.o
@@ -267,6 +268,10 @@ mapping.o : cell.o
 mapping.o : constants.o
 mapping.o : density.o
 mapping.o : io.o
+mixing.o : ../UtilXlib/mp.o
+mixing.o : cell.o
+mixing.o : constants.o
+mixing.o : core_fft.o
 semiconductor.o : cell.o
 semiconductor.o : constants.o
 semiconductor.o : density.o

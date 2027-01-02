@@ -286,6 +286,8 @@ CONTAINS
         no_electrostatics = .FALSE.
         !
         lsurface = .FALSE.
+        !
+        env_mixing = .FALSE.
         lvolume = .FALSE.
         !
         env_ecut = 0.D0
@@ -470,6 +472,8 @@ CONTAINS
         CALL env_mp_bcast(lvolume, io%node, io%comm)
         !
         CALL env_mp_bcast(lsurface, io%node, io%comm)
+        !
+        CALL env_mp_bcast(env_mixing, io%node, io%comm)
         !
         CALL env_mp_bcast(atomicspread, io%node, io%comm)
         !
