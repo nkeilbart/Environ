@@ -261,6 +261,29 @@ NAMELIST: &ENVIRON
    +--------------------------------------------------------------------
    
    +--------------------------------------------------------------------
+   Variable:       env_mixing
+   
+   Type:           LOGICAL
+   Default:        .FALSE.
+   Description:    Screen the change of the density in the density mixing of the calling program with
+                   the static dielectric of the environment. The Thomas-Fermi screening of the electrons
+                   is kept, but their Coulomb interaction is the one in the dielectric.
+                   
+                   Meant for metallic slabs in a solvent, where it can speed up the self-consistent cycle
+                   and allow a larger mixing_beta (0.3 worked well for the slab it was tested on). The
+                   screening is that of a metal: for molecules the cycle can become erratic and fail to
+                   converge. Use mixing_mode = 'plain' without env_mixing in that case.
+                   
+                   Quantum ESPRESSO needs the patch install/qe-patches/qe-7.6-environ-mixing.patch and
+                   mixing_mode = 'local-TF' in its input: the screening then replaces the one of
+                   'local-TF', and nothing else changes. Without the patch, with another mixing_mode or
+                   without a static dielectric the keyword has no effect. The screening of 'local-TF'
+                   is used until Environ contributes to the potential (environ_thr), for a step in which
+                   the relative residual of the solver stays above 0.1, and in calculations with lgcscf.
+   Status:         OPTIONAL
+   +--------------------------------------------------------------------
+   
+   +--------------------------------------------------------------------
    Variable:       env_surface_tension
    
    Type:           REAL
@@ -1567,4 +1590,4 @@ CARD: DIELECTRIC_REGIONS { bohr | angstrom }
 ===END OF CARD==========================================================
 
 
-This file has been created by helpdoc utility on Sat Jun 25 10:08:41 CDT 2022
+This file has been created by helpdoc utility on Fri Jan 01 20:49:32 PST 2027

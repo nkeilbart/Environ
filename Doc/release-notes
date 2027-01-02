@@ -6,6 +6,8 @@ New in version 3.1:
   * fix bug in coupling lgcscf with Environ
   * fix bug in double-cell mapping
   * simplified configure and installation
+  * add env_mixing: density mixing of pw.x screened with the dielectric, for metallic slabs in a
+    solvent (needs a patch to QE, see README.md)
 
 New in version 3.0:
 

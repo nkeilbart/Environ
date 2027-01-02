@@ -57,7 +57,7 @@
    <p><a href="#idm3">INTRODUCTION</a></p>
    <p><a href="#idm18">&amp;ENVIRON</a></p>
 <blockquote>
-<a href="#idm20">atomicspread</a> | <a href="#idm24">cion</a> | <a href="#idm28">cionmax</a> | <a href="#idm32">electrolyte_entropy</a> | <a href="#idm36">electrolyte_linearized</a> | <a href="#idm40">env_confine</a> | <a href="#idm44">env_dielectric_regions</a> | <a href="#idm48">env_ecut</a> | <a href="#idm52">env_electrolyte_ntyp</a> | <a href="#idm56">env_electrostatic</a> | <a href="#idm60">no_electrostatics</a> | <a href="#idm64">env_external_charges</a> | <a href="#idm68">env_nrep</a> | <a href="#idm72">env_optical_permittivity</a> | <a href="#idm76">env_pressure</a> | <a href="#idm80">env_static_permittivity</a> | <a href="#idm84">env_surface_tension</a> | <a href="#idm88">environ_nskip</a> | <a href="#idm91">environ_restart</a> | <a href="#idm95">environ_thr</a> | <a href="#idm99">environ_type</a> | <a href="#idm103">rion</a> | <a href="#idm107">sc_carrier_density</a> | <a href="#idm111">sc_permittivity</a> | <a href="#idm115">sc_electrode_chg</a> | <a href="#idm119">sc_chg_thr</a> | <a href="#idm123">system_axis</a> | <a href="#idm126">system_dim</a> | <a href="#idm129">system_ntyp</a> | <a href="#idm132">temperature</a> | <a href="#idm136">verbose</a> | <a href="#idm140">zion</a> | <a href="#idm144">lvolume</a> | <a href="#idm148">lsurface</a>
+<a href="#idm20">atomicspread</a> | <a href="#idm24">cion</a> | <a href="#idm28">cionmax</a> | <a href="#idm32">electrolyte_entropy</a> | <a href="#idm36">electrolyte_linearized</a> | <a href="#idm40">env_confine</a> | <a href="#idm44">env_dielectric_regions</a> | <a href="#idm48">env_ecut</a> | <a href="#idm52">env_electrolyte_ntyp</a> | <a href="#idm56">env_electrostatic</a> | <a href="#idm60">no_electrostatics</a> | <a href="#idm64">env_external_charges</a> | <a href="#idm68">env_nrep</a> | <a href="#idm72">env_optical_permittivity</a> | <a href="#idm76">env_pressure</a> | <a href="#idm80">env_static_permittivity</a> | <a href="#id_env_mixing">env_mixing</a> | <a href="#idm84">env_surface_tension</a> | <a href="#idm88">environ_nskip</a> | <a href="#idm91">environ_restart</a> | <a href="#idm95">environ_thr</a> | <a href="#idm99">environ_type</a> | <a href="#idm103">rion</a> | <a href="#idm107">sc_carrier_density</a> | <a href="#idm111">sc_permittivity</a> | <a href="#idm115">sc_electrode_chg</a> | <a href="#idm119">sc_chg_thr</a> | <a href="#idm123">system_axis</a> | <a href="#idm126">system_dim</a> | <a href="#idm129">system_ntyp</a> | <a href="#idm132">temperature</a> | <a href="#idm136">verbose</a> | <a href="#idm140">zion</a> | <a href="#idm144">lvolume</a> | <a href="#idm148">lsurface</a>
 </blockquote>
    <p><a href="#idm152">&amp;BOUNDARY</a></p>
 <blockquote>
@@ -506,6 +506,40 @@ DEFAULT:
 
 environ_type .EQ. water | water-cation | water-anion : 78.3D0
 environ_type .EQ. input | vacuum                     : 1.D0
+         </pre></blockquote></td></tr>
+</table>
+<div align="right" style="margin-bottom: 5;">[<a href="#__top__">Back to Top</a>]</div>
+      <a name="id_env_mixing"></a><a name="env_mixing"></a><table width="100%" style="border-color:   #b5b500; border-style: solid; border-width: 2; margin-bottom: 10; table-layout: auto; background-color: #FFFFFF;">
+<tr>
+<th align="left" valign="top" width="20%" style="background: #ffff99; padding: 2 2 2 10; ">env_mixing</th>
+<td style="text-align: left; vertical-align: top; background: #ffffc3; padding: 2 2 2 5; ">LOGICAL</td>
+</tr>
+<tr>
+<td style="text-align: right; vertical-align: top; background: #ffffc3; padding: 2 10 2 10; "><i>Default:</i></td>
+<td style="text-align: left;  vertical-align: top; background: #fff3d9; padding: 2 2 2 5; "> .FALSE.
+         </td>
+</tr>
+<tr>
+<td style="text-align: right; vertical-align: top; background: #ffffc3; padding: 2 10 2 10; "><i>Status:</i></td>
+<td style="text-align: left;  vertical-align: top; background: #fff3d9; padding: 2 2 2 5; "> OPTIONAL
+         </td>
+</tr>
+<tr><td align="left" valign="top" colspan="2"><blockquote><pre style="margin-bottom: -1em;">
+Screen the change of the density in the density mixing of the calling program with
+the static dielectric of the environment. The Thomas-Fermi screening of the electrons
+is kept, but their Coulomb interaction is the one in the dielectric.
+
+Meant for metallic slabs in a solvent, where it can speed up the self-consistent cycle
+and allow a larger mixing_beta (0.3 worked well for the slab it was tested on). The
+screening is that of a metal: for molecules the cycle can become erratic and fail to
+converge. Use mixing_mode = 'plain' without env_mixing in that case.
+
+Quantum ESPRESSO needs the patch install/qe-patches/qe-7.6-environ-mixing.patch and
+mixing_mode = 'local-TF' in its input: the screening then replaces the one of
+'local-TF', and nothing else changes. Without the patch, with another mixing_mode or
+without a static dielectric the keyword has no effect. The screening of 'local-TF'
+is used until Environ contributes to the potential (environ_thr), for a step in which
+the relative residual of the solver stays above 0.1, and in calculations with lgcscf.
          </pre></blockquote></td></tr>
 </table>
 <div align="right" style="margin-bottom: 5;">[<a href="#__top__">Back to Top</a>]</div>
